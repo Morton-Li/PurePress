@@ -21,6 +21,7 @@ use PurePress\Contracts\ModuleInterface;
 use PurePress\Governance\RegistrationEmailVerificationStore;
 use PurePress\Lifecycle\UpgradeCleaner;
 use PurePress\Support\HookRegistry;
+use PurePress\Update\GitHubReleaseUpdater;
 
 final class Plugin
 {
@@ -67,6 +68,7 @@ final class Plugin
         $hooks = new HookRegistry();
         $options = new OptionRepository();
 
+        (new GitHubReleaseUpdater())->register($hooks);
         UpgradeCleaner::deleteDeprecatedCookies();
 
         $hooks->action(
