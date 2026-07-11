@@ -19,6 +19,7 @@ use PurePress\Configuration\OptionRepository;
 use PurePress\Configuration\OptionSynchronizer;
 use PurePress\Contracts\ModuleInterface;
 use PurePress\Governance\RegistrationEmailVerificationStore;
+use PurePress\Lifecycle\UpgradeCleaner;
 use PurePress\Support\HookRegistry;
 
 final class Plugin
@@ -66,12 +67,16 @@ final class Plugin
         $hooks = new HookRegistry();
         $options = new OptionRepository();
 
+        UpgradeCleaner::deleteDeprecatedCookies();
+
         $hooks->action(
             RegistrationEmailVerificationStore::CLEANUP_HOOK,
             [RegistrationEmailVerificationStore::class, 'deleteExpiredStatic']
         );
 
-        if ($options->storedVersion() !== PUREPRESS_VERSION) {
+        $storedVersion = $options->storedVersion();
+
+        if ($storedVersion !== PUREPRESS_VERSION && UpgradeCleaner::migrate($storedVersion)) {
             new OptionSynchronizer($options)->sync();
         }
 
