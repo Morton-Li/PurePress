@@ -37,13 +37,12 @@ final class OptionSynchronizer
      */
     public function sync(): void
     {
-        $this->options->saveVersion();
-
         foreach (ModuleCatalog::definitions() as $definition) {
             $this->options->createModuleIfMissing($definition->id());
         }
 
         $this->deleteDeprecatedOptions();
+        $this->options->saveVersion();
     }
 
     /**

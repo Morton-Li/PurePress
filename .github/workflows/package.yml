@@ -93,6 +93,83 @@ jobs:
           cd build
           zip -qr "../dist/${{ steps.version.outputs.zip_name }}" purepress
 
+      - name: Build release update manifest
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          package_path="dist/${{ steps.version.outputs.zip_name }}"
+          package_sha256="$(sha256sum "${package_path}" | awk '{print $1}')"
+          package_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${{ steps.version.outputs.zip_name }}"
+          details_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+
+          php -r '
+          [$pluginFile, $manifestFile, $version, $packageUrl, $sha256, $detailsUrl] = array_slice($argv, 1);
+          $plugin = file_get_contents($pluginFile);
+          $headers = [];
+
+          foreach ([
+              "requires_wordpress" => "Requires at least",
+              "tested_wordpress" => "Tested up to",
+              "requires_php" => "Requires PHP",
+          ] as $key => $header) {
+              if (! preg_match("/^\\s*\\*\\s*" . preg_quote($header, "/") . ":\\s*([^\\s]+)/m", $plugin, $matches)) {
+                  fwrite(STDERR, "Unable to read {$header} from {$pluginFile}\n");
+                  exit(1);
+              }
+
+              $headers[$key] = $matches[1];
+          }
+
+          $manifest = [
+              "version" => $version,
+              "package" => $packageUrl,
+              "sha256" => $sha256,
+              "requires_wordpress" => $headers["requires_wordpress"],
+              "tested_wordpress" => $headers["tested_wordpress"],
+              "requires_php" => $headers["requires_php"],
+              "details" => $detailsUrl,
+          ];
+
+          file_put_contents(
+              $manifestFile,
+              json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n"
+          );
+          ' purepress.php dist/purepress-update.json "${{ steps.version.outputs.version }}" "${package_url}" "${package_sha256}" "${details_url}"
+
+      - name: Validate release package and update manifest
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          package_path="dist/${{ steps.version.outputs.zip_name }}"
+          test "$(unzip -Z1 "${package_path}" | sed -n '1p')" = "purepress/"
+          unzip -Z1 "${package_path}" | grep -Fx "purepress/purepress.php" >/dev/null
+          unzip -tq "${package_path}"
+
+          php -r '
+          [$manifestFile, $packageFile, $version] = array_slice($argv, 1);
+          $manifest = json_decode(file_get_contents($manifestFile), true, 16, JSON_THROW_ON_ERROR);
+          $expectedPackage = "https://github.com/Morton-Li/PurePress/releases/download/v{$version}/purepress-v{$version}.zip";
+
+          if (($manifest["version"] ?? null) !== $version) {
+              fwrite(STDERR, "Update manifest version mismatch.\n");
+              exit(1);
+          }
+
+          if (($manifest["package"] ?? null) !== $expectedPackage) {
+              fwrite(STDERR, "Update manifest package URL mismatch.\n");
+              exit(1);
+          }
+
+          if (($manifest["sha256"] ?? null) !== hash_file("sha256", $packageFile)) {
+              fwrite(STDERR, "Update manifest package digest mismatch.\n");
+              exit(1);
+          }
+          ' dist/purepress-update.json "${package_path}" "${{ steps.version.outputs.version }}"
+
       - name: Upload installable plugin artifact
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
@@ -106,7 +183,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: purepress-release-package
-          path: dist/${{ steps.version.outputs.zip_name }}
+          path: |
+            dist/${{ steps.version.outputs.zip_name }}
+            dist/purepress-update.json
           if-no-files-found: error
 
   release:
@@ -127,5 +206,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/${{ needs.package.outputs.zip_name }}
+          files: |
+            dist/${{ needs.package.outputs.zip_name }}
+            dist/purepress-update.json
           generate_release_notes: true

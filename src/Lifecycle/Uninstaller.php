@@ -18,6 +18,7 @@ use PurePress\Governance\GeoIpDatabase;
 use PurePress\Governance\RegistrationEmailVerificationStore;
 use PurePress\Governance\RegistrationRateLimitStore;
 use PurePress\Optimization\PageCacheModule;
+use PurePress\Update\GitHubReleaseUpdater;
 
 final class Uninstaller
 {
@@ -33,6 +34,7 @@ final class Uninstaller
         PageCacheModule::clear();
         RegistrationEmailVerificationStore::uninstall();
         RegistrationRateLimitStore::uninstall();
+        GitHubReleaseUpdater::clearCache();
 
         if (
             ! isset($wpdb)
