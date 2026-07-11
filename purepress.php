@@ -7,6 +7,7 @@
  * Requires at least: 7.0
  * Tested up to: 7.0
  * Requires PHP: 8.5
+ * Update URI: https://github.com/Morton-Li/PurePress
  * Author: Morton Li
  * License: GPL-3.0-only
  * License URI: https://www.gnu.org/licenses/gpl-3.0.html
