@@ -329,18 +329,16 @@ final class LoginAddressModule implements ModuleInterface
     private function canUseDefaultLogoutRequest(): bool
     {
         $action = $this->requestAction();
-        $nonce = $_REQUEST['_wpnonce'] ?? '';
+        $nonce = $this->requestValue('_wpnonce');
 
         if (
             $action !== 'logout'
             || ! function_exists('is_user_logged_in')
             || ! is_user_logged_in()
-            || ! is_scalar($nonce)
+            || $nonce === ''
         ) {
             return false;
         }
-
-        $nonce = function_exists('wp_unslash') ? wp_unslash((string) $nonce) : (string) $nonce;
 
         return function_exists('wp_verify_nonce') && (bool) wp_verify_nonce($nonce, 'log-out');
     }
@@ -358,15 +356,27 @@ final class LoginAddressModule implements ModuleInterface
      */
     private function requestAction(): string
     {
-        $action = $_REQUEST['action'] ?? '';
+        $action = $this->requestValue('action');
 
-        if (! is_scalar($action)) {
+        return function_exists('sanitize_key') ? sanitize_key($action) : strtolower(trim($action));
+    }
+
+    /**
+     * 从 POST 或查询参数读取请求值，不接受同名 Cookie 覆盖入口动作或 nonce。
+     *
+     * @param string $key 请求字段名。
+     */
+    private function requestValue(string $key): string
+    {
+        $value = array_key_exists($key, $_POST) ? $_POST[$key] : ($_GET[$key] ?? '');
+
+        if (! is_scalar($value)) {
             return '';
         }
 
-        $action = function_exists('wp_unslash') ? wp_unslash((string) $action) : (string) $action;
+        $value = function_exists('wp_unslash') ? wp_unslash((string) $value) : (string) $value;
 
-        return function_exists('sanitize_key') ? sanitize_key($action) : strtolower(trim($action));
+        return trim($value);
     }
 
     /**
@@ -428,6 +438,10 @@ final class LoginAddressModule implements ModuleInterface
      */
     private function filterCoreEntryUrl(string $url): string
     {
+        if (! $this->isLocalEntryUrl($url)) {
+            return $url;
+        }
+
         if ($this->urlTargetsEntry($url, 'wp-login.php')) {
             if ($this->isPostPasswordUrl($url)) {
                 return $url;
@@ -449,6 +463,59 @@ final class LoginAddressModule implements ModuleInterface
         }
 
         return $url;
+    }
+
+    /**
+     * 判断入口 URL 是否属于当前站点或当前 Multisite 网络。
+     *
+     * URL 过滤器也可能收到第三方站点的绝对地址；即使外站路径恰好以
+     * `wp-login.php` 结尾，也不能把它改写为本站自定义入口。
+     *
+     * @param string $url 待检查 URL。
+     */
+    private function isLocalEntryUrl(string $url): bool
+    {
+        $parts = wp_parse_url(html_entity_decode($url));
+
+        if (! is_array($parts)) {
+            return false;
+        }
+
+        $host = isset($parts['host']) && is_scalar($parts['host'])
+            ? strtolower(rtrim(trim((string) $parts['host']), '.'))
+            : '';
+
+        if ($host === '') {
+            return true;
+        }
+
+        $origins = [];
+
+        if (function_exists('home_url')) {
+            $origins[] = home_url('/');
+        }
+
+        if (function_exists('network_home_url')) {
+            $origins[] = network_home_url('/');
+        }
+
+        if (function_exists('get_option')) {
+            $origins[] = get_option('siteurl', '');
+        }
+
+        foreach ($origins as $origin) {
+            if (! is_scalar($origin)) {
+                continue;
+            }
+
+            $originHost = wp_parse_url((string) $origin, PHP_URL_HOST);
+
+            if (is_string($originHost) && hash_equals(strtolower(rtrim($originHost, '.')), $host)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -501,7 +568,7 @@ final class LoginAddressModule implements ModuleInterface
      */
     private function isPostPasswordUrl(string $url): bool
     {
-        return str_contains(html_entity_decode($url), 'action=postpass');
+        return $this->urlAction($url) === 'postpass';
     }
 
     /**
@@ -511,7 +578,32 @@ final class LoginAddressModule implements ModuleInterface
      */
     private function isLogoutUrl(string $url): bool
     {
-        return str_contains(html_entity_decode($url), 'action=logout');
+        return $this->urlAction($url) === 'logout';
+    }
+
+    /**
+     * 读取 URL 中的精确 action 查询参数。
+     *
+     * @param string $url 待检查 URL。
+     */
+    private function urlAction(string $url): string
+    {
+        $query = wp_parse_url(html_entity_decode($url), PHP_URL_QUERY);
+
+        if (! is_string($query) || $query === '') {
+            return '';
+        }
+
+        parse_str($query, $parameters);
+        $action = $parameters['action'] ?? '';
+
+        if (! is_scalar($action)) {
+            return '';
+        }
+
+        $action = (string) $action;
+
+        return function_exists('sanitize_key') ? sanitize_key($action) : strtolower(trim($action));
     }
 
     /**
@@ -565,11 +657,11 @@ final class LoginAddressModule implements ModuleInterface
     private function requestPath(): string
     {
         $requestUri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI'])
-            ? rawurldecode($_SERVER['REQUEST_URI'])
+            ? $_SERVER['REQUEST_URI']
             : '';
         $path = wp_parse_url($requestUri, PHP_URL_PATH);
 
-        return is_string($path) ? $this->normalizeUrlPath($path) : '';
+        return is_string($path) ? $this->normalizeUrlPath(rawurldecode($path)) : '';
     }
 
     /**

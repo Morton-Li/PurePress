@@ -112,28 +112,20 @@ final class GuestCommentsModule implements ModuleInterface
         $ip = $this->currentRequestIp($commentData['comment_author_IP'] ?? '');
         $windowSeconds = $this->settingInt('window_minutes', 10, 1, 1440) * MINUTE_IN_SECONDS;
 
-        if ($email !== '') {
-            $emailLimit = $this->settingInt('email_limit', 5, 1, 1000);
-
-            if ($this->store->wouldExceed(self::SCOPE_EMAIL, $email, $emailLimit)) {
-                $this->rejectComment();
-            }
-        }
-
         if ($ip !== '') {
             $ipLimit = $this->settingInt('ip_limit', 5, 1, 10000);
 
-            if ($this->store->wouldExceed(self::SCOPE_IP, $ip, $ipLimit)) {
+            if (! $this->store->consume(self::SCOPE_IP, $ip, $ipLimit, $windowSeconds)) {
                 $this->rejectComment();
             }
         }
 
         if ($email !== '') {
-            $this->store->record(self::SCOPE_EMAIL, $email, $windowSeconds);
-        }
+            $emailLimit = $this->settingInt('email_limit', 5, 1, 1000);
 
-        if ($ip !== '') {
-            $this->store->record(self::SCOPE_IP, $ip, $windowSeconds);
+            if (! $this->store->consume(self::SCOPE_EMAIL, $email, $emailLimit, $windowSeconds)) {
+                $this->rejectComment();
+            }
         }
 
         return $commentData;
@@ -223,12 +215,14 @@ final class GuestCommentsModule implements ModuleInterface
      */
     private function currentRequestIp(mixed $commentIp): string
     {
-        $ip = is_scalar($commentIp) ? trim((string) $commentIp) : '';
+        $serverIp = $_SERVER['REMOTE_ADDR'] ?? '';
+        $serverIp = is_string($serverIp) ? trim($serverIp) : '';
 
-        if ($ip === '') {
-            $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-            $ip = is_string($ip) ? trim($ip) : '';
+        if (false !== filter_var($serverIp, FILTER_VALIDATE_IP)) {
+            return $serverIp;
         }
+
+        $ip = is_scalar($commentIp) ? trim((string) $commentIp) : '';
 
         return false !== filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
     }

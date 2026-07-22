@@ -38,7 +38,6 @@ final class WordPressFingerprintModule implements ModuleInterface
     public function register(HookRegistry $hooks): void
     {
         $hooks->action('wp', [$this, 'removeFrontendGenerator']);
-        $hooks->action('init', [$this, 'bootstrapPublicAdminAuthCookie'], 0);
         $hooks->action('admin_init', [$this, 'disableAdminAssetConcatenation'], 0);
         $hooks->filter('admin_url', [$this, 'rewriteAdminUrl']);
         $hooks->filter('network_admin_url', [$this, 'rewriteAdminUrl']);
@@ -99,7 +98,7 @@ final class WordPressFingerprintModule implements ModuleInterface
 
         $parts = wp_parse_url($url);
 
-        if (! is_array($parts) || ! isset($parts['path'])) {
+        if (! is_array($parts) || ! isset($parts['path']) || ! $this->isLocalUrl($parts)) {
             return $url;
         }
 
@@ -135,66 +134,6 @@ final class WordPressFingerprintModule implements ModuleInterface
         );
 
         return implode("\n", $lines);
-    }
-
-    /**
-     * 为已有登录会话补齐公开后台地址所需的认证 Cookie。
-     *
-     * 插件更新前已经登录的用户通常只有 `/wp-admin` path 下的后台认证 Cookie。
-     * 访问 `/console` 时，浏览器不会发送旧 path 的 Cookie，因此这里通过已存在且有效的前台登录 Cookie
-     * 在当前请求内补齐后台认证 Cookie，避免被 auth_redirect 误判为未登录。
-     */
-    public function bootstrapPublicAdminAuthCookie(): void
-    {
-        if (! $this->isPublicAdminRequest() || ! defined('LOGGED_IN_COOKIE')) {
-            return;
-        }
-
-        $scheme = $this->currentAuthCookieScheme();
-        $cookieName = $this->authCookieNameForScheme($scheme);
-
-        if ($cookieName === '' || $this->cookieValue($cookieName) !== '') {
-            return;
-        }
-
-        $loggedInCookie = $this->cookieValue(LOGGED_IN_COOKIE);
-
-        if (
-            $loggedInCookie === ''
-            || ! function_exists('wp_validate_auth_cookie')
-            || ! function_exists('wp_parse_auth_cookie')
-            || ! function_exists('wp_generate_auth_cookie')
-            || ! defined('COOKIE_DOMAIN')
-        ) {
-            return;
-        }
-
-        $userId = wp_validate_auth_cookie($loggedInCookie, 'logged_in');
-        $cookieParts = wp_parse_auth_cookie($loggedInCookie, 'logged_in');
-
-        if (! is_int($userId) || ! is_array($cookieParts)) {
-            return;
-        }
-
-        $expiration = isset($cookieParts['expiration']) && is_scalar($cookieParts['expiration'])
-            ? (int) $cookieParts['expiration']
-            : 0;
-        $token = isset($cookieParts['token']) && is_scalar($cookieParts['token'])
-            ? (string) $cookieParts['token']
-            : '';
-
-        if ($expiration <= time() || $token === '') {
-            return;
-        }
-
-        $authCookie = wp_generate_auth_cookie($userId, $expiration, $scheme, $token);
-
-        if ($authCookie === '') {
-            return;
-        }
-
-        $_COOKIE[$cookieName] = $authCookie;
-        $this->setPublicAdminAuthCookie($cookieName, $authCookie, 0, $scheme === 'secure_auth');
     }
 
     /**
@@ -279,7 +218,7 @@ final class WordPressFingerprintModule implements ModuleInterface
 
         $parts = wp_parse_url($url);
 
-        if (! is_array($parts) || ! isset($parts['path'])) {
+        if (! is_array($parts) || ! isset($parts['path']) || ! $this->isLocalUrl($parts)) {
             return $url;
         }
 
@@ -358,40 +297,6 @@ final class WordPressFingerprintModule implements ModuleInterface
     }
 
     /**
-     * 判断当前请求是否命中公开后台地址。
-     */
-    private function isPublicAdminRequest(): bool
-    {
-        $requestUri = $_SERVER['REQUEST_URI'] ?? '';
-
-        if (! is_string($requestUri) || $requestUri === '') {
-            return false;
-        }
-
-        $path = wp_parse_url($requestUri, PHP_URL_PATH);
-
-        if (! is_string($path) || $path === '') {
-            return false;
-        }
-
-        return preg_match(
-            '#(^|/)' . preg_quote(trim(self::PUBLIC_ADMIN_PATH, '/'), '#') . '(?=/|$)#',
-            rawurldecode($path)
-        ) === 1;
-    }
-
-    /**
-     * 读取当前请求应使用的后台认证 Cookie 类型。
-     */
-    private function currentAuthCookieScheme(): string
-    {
-        $isSecureRequest = function_exists('is_ssl') && is_ssl();
-        $forceSecureAdmin = function_exists('force_ssl_admin') && force_ssl_admin();
-
-        return $isSecureRequest || $forceSecureAdmin ? 'secure_auth' : 'auth';
-    }
-
-    /**
      * 根据 WordPress 认证类型读取对应 Cookie 名称。
      *
      * @param string $scheme WordPress 认证类型。
@@ -407,18 +312,6 @@ final class WordPressFingerprintModule implements ModuleInterface
         }
 
         return '';
-    }
-
-    /**
-     * 读取指定 Cookie 的字符串值。
-     *
-     * @param string $cookieName Cookie 名称。
-     */
-    private function cookieValue(string $cookieName): string
-    {
-        $value = $_COOKIE[$cookieName] ?? '';
-
-        return is_scalar($value) ? (string) $value : '';
     }
 
     /**
@@ -438,11 +331,14 @@ final class WordPressFingerprintModule implements ModuleInterface
         setcookie(
             $cookieName,
             $value,
-            $expire,
-            $this->publicAdminCookiePath(),
-            COOKIE_DOMAIN,
-            $secure,
-            true
+            [
+                'expires' => $expire,
+                'path' => $this->publicAdminCookiePath(),
+                'domain' => (string) COOKIE_DOMAIN,
+                'secure' => $secure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]
         );
     }
 
@@ -456,9 +352,21 @@ final class WordPressFingerprintModule implements ModuleInterface
         }
 
         $past = time() - (defined('YEAR_IN_SECONDS') ? YEAR_IN_SECONDS : 31536000);
+        $secure = function_exists('is_ssl') && is_ssl();
 
         foreach ($this->authCookieNames() as $cookieName) {
-            setcookie($cookieName, ' ', $past, $this->publicAdminCookiePath(), COOKIE_DOMAIN);
+            setcookie(
+                $cookieName,
+                '',
+                [
+                    'expires' => $past,
+                    'path' => $this->publicAdminCookiePath(),
+                    'domain' => (string) COOKIE_DOMAIN,
+                    'secure' => $secure,
+                    'httponly' => true,
+                    'samesite' => 'Lax',
+                ]
+            );
         }
     }
 
@@ -498,6 +406,57 @@ final class WordPressFingerprintModule implements ModuleInterface
         }
 
         return '/' . trim($contentPath, '/') . '/themes/';
+    }
+
+    /**
+     * 判断解析后的 URL 是否属于当前 WordPress 站点。
+     *
+     * 相对 URL 可直接处理；绝对 URL 只允许当前首页、siteurl 或 WP_CONTENT_URL
+     * 使用的主机，避免把第三方 CDN 或外部链接中恰好同名的路径错误改写。
+     *
+     * @param array<string,mixed> $parts URL 组成部分。
+     */
+    private function isLocalUrl(array $parts): bool
+    {
+        $host = isset($parts['host']) && is_scalar($parts['host'])
+            ? strtolower(rtrim(trim((string) $parts['host']), '.'))
+            : '';
+
+        if ($host === '') {
+            return true;
+        }
+
+        $origins = [];
+
+        if (function_exists('home_url')) {
+            $origins[] = home_url('/');
+        }
+
+        if (function_exists('network_home_url')) {
+            $origins[] = network_home_url('/');
+        }
+
+        if (function_exists('get_option')) {
+            $origins[] = get_option('siteurl', '');
+        }
+
+        if (defined('WP_CONTENT_URL')) {
+            $origins[] = WP_CONTENT_URL;
+        }
+
+        foreach ($origins as $origin) {
+            if (! is_scalar($origin)) {
+                continue;
+            }
+
+            $originHost = wp_parse_url((string) $origin, PHP_URL_HOST);
+
+            if (is_string($originHost) && hash_equals(strtolower(rtrim($originHost, '.')), $host)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
