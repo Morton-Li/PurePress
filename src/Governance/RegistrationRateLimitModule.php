@@ -137,20 +137,13 @@ final class RegistrationRateLimitModule implements ModuleInterface
 
         $this->store->deleteExpired();
 
-        if ($this->store->wouldExceed(self::SCOPE_EMAIL, $email, $emailLimit)) {
+        if ($ip !== '' && ! $this->store->consume(self::SCOPE_IP, $ip, $ipLimit, $ipWindowSeconds)) {
             $errors->add($errorCode, '注册请求过于频繁，请稍后再试。');
             return $errors;
         }
 
-        if ($ip !== '' && $this->store->wouldExceed(self::SCOPE_IP, $ip, $ipLimit)) {
+        if (! $this->store->consume(self::SCOPE_EMAIL, $email, $emailLimit, $emailWindowSeconds)) {
             $errors->add($errorCode, '注册请求过于频繁，请稍后再试。');
-            return $errors;
-        }
-
-        $this->store->record(self::SCOPE_EMAIL, $email, $emailWindowSeconds);
-
-        if ($ip !== '') {
-            $this->store->record(self::SCOPE_IP, $ip, $ipWindowSeconds);
         }
 
         return $errors;

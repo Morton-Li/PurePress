@@ -21,7 +21,7 @@ use Throwable;
 
 final class S3MediaModule implements ModuleInterface
 {
-    private const string MODULE_ID = 'integration.s3_media';
+    public const string MODULE_ID = 'integration.s3_media';
     private const string REMOTE_META_KEY = '_purepress_s3_media';
     private const string ERROR_META_KEY = '_purepress_s3_media_error';
 
@@ -38,6 +38,13 @@ final class S3MediaModule implements ModuleInterface
      * @var list<string>
      */
     private array $downloadedEditFiles = [];
+
+    /**
+     * 等待 WordPress 元数据最终写入成功后再删除的本地文件。
+     *
+     * @var array<int,array{metadata: array<string,mixed>, files: list<string>, base_dir: string}>
+     */
+    private array $pendingLocalCleanup = [];
 
     /**
      * 缓存后的模块配置。
@@ -77,6 +84,19 @@ final class S3MediaModule implements ModuleInterface
     public function register(HookRegistry $hooks): void
     {
         $hooks->filter('wp_generate_attachment_metadata', [$this, 'uploadAttachmentFiles'], 20, 3);
+        $this->registerManagedAttachmentHooks($hooks);
+    }
+
+    /**
+     * 注册已接管附件所需的兼容 Hook。
+     *
+     * 即使管理员关闭新的 S3 上传，历史附件仍只存在于远端；它们的 URL、编辑、
+     * 目录移动和删除能力不能随模块开关一起消失。
+     *
+     * @param HookRegistry $hooks WordPress Hook 注册器。
+     */
+    public function registerManagedAttachmentHooks(HookRegistry $hooks): void
+    {
         $hooks->filter('wp_update_attachment_metadata', [$this, 'syncUpdatedAttachmentMetadata'], 20, 2);
         $hooks->filter('wp_get_attachment_url', [$this, 'remoteAttachmentUrl'], 20, 2);
         $hooks->filter('attachment_link', [$this, 'remoteAttachmentLink'], 20, 2);
@@ -104,6 +124,8 @@ final class S3MediaModule implements ModuleInterface
             return $data;
         }
 
+        $originalData = $data;
+
         $uploadDir = $this->uploadDir();
 
         if ([] === $uploadDir) {
@@ -128,7 +150,12 @@ final class S3MediaModule implements ModuleInterface
 
         $localFiles = [];
         $mainPath = $this->absolutePath($sourceMainRelativePath, $uploadDir);
-        $mainUpload = $this->ensureRemoteFile($mainPath, $targetMainRelativePath, (string) get_post_mime_type($attachmentId));
+        $mainUpload = $this->ensureRemoteFile(
+            $mainPath,
+            $targetMainRelativePath,
+            (string) get_post_mime_type($attachmentId),
+            $remote
+        );
 
         if (! $mainUpload['success']) {
             update_post_meta($attachmentId, self::ERROR_META_KEY, $mainUpload['message']);
@@ -148,11 +175,16 @@ final class S3MediaModule implements ModuleInterface
                 $sourceSizeRelativePath = $this->relativeSiblingPath($sourceMainRelativePath, $sizeData['file']);
                 $targetSizeRelativePath = $this->relativeSiblingPath($targetMainRelativePath, $targetSizeFile);
                 $sizePath = $this->absolutePath($sourceSizeRelativePath, $uploadDir);
-                $sizeUpload = $this->ensureRemoteFile($sizePath, $targetSizeRelativePath, (string) ($sizeData['mime-type'] ?? get_post_mime_type($attachmentId)));
+                $sizeUpload = $this->ensureRemoteFile(
+                    $sizePath,
+                    $targetSizeRelativePath,
+                    (string) ($sizeData['mime-type'] ?? get_post_mime_type($attachmentId)),
+                    $remote
+                );
 
                 if (! $sizeUpload['success']) {
-                    unset($data['sizes'][$sizeName]);
-                    continue;
+                    $this->cleanupFailedOffload($attachmentId, $remote, $sizeUpload['message']);
+                    return $originalData;
                 }
 
                 $remote['files']['sizes'][(string) $sizeName] = $sizeUpload['key'];
@@ -166,13 +198,21 @@ final class S3MediaModule implements ModuleInterface
             $sourceOriginalRelativePath = $this->relativeSiblingPath($sourceMainRelativePath, $data['original_image']);
             $targetOriginalRelativePath = $this->relativeSiblingPath($targetMainRelativePath, $targetOriginalFile);
             $originalPath = $this->absolutePath($sourceOriginalRelativePath, $uploadDir);
-            $originalUpload = $this->ensureRemoteFile($originalPath, $targetOriginalRelativePath, (string) get_post_mime_type($attachmentId));
+            $originalUpload = $this->ensureRemoteFile(
+                $originalPath,
+                $targetOriginalRelativePath,
+                (string) get_post_mime_type($attachmentId),
+                $remote
+            );
 
-            if ($originalUpload['success']) {
-                $remote['files']['original_image'] = $originalUpload['key'];
-                $data['original_image'] = $targetOriginalFile;
-                $localFiles[] = $originalPath;
+            if (! $originalUpload['success']) {
+                $this->cleanupFailedOffload($attachmentId, $remote, $originalUpload['message']);
+                return $originalData;
             }
+
+            $remote['files']['original_image'] = $originalUpload['key'];
+            $data['original_image'] = $targetOriginalFile;
+            $localFiles[] = $originalPath;
         }
 
         if (! empty($data['filesize']) || ! is_readable($mainPath)) {
@@ -182,10 +222,27 @@ final class S3MediaModule implements ModuleInterface
         }
 
         $data['file'] = $targetMainRelativePath;
-        update_post_meta($attachmentId, '_wp_attached_file', $targetMainRelativePath);
-        update_post_meta($attachmentId, self::REMOTE_META_KEY, $remote);
+        $previousAttachedFile = get_post_meta($attachmentId, '_wp_attached_file', true);
+        $previousRemote = get_post_meta($attachmentId, self::REMOTE_META_KEY, true);
+        $hadRemote = metadata_exists('post', $attachmentId, self::REMOTE_META_KEY);
+        $attachedStored = $this->storePostMeta($attachmentId, '_wp_attached_file', $targetMainRelativePath);
+        $remoteStored = $attachedStored && $this->storePostMeta($attachmentId, self::REMOTE_META_KEY, $remote);
+
+        if (! $attachedStored || ! $remoteStored) {
+            update_post_meta($attachmentId, '_wp_attached_file', $previousAttachedFile);
+
+            if ($hadRemote) {
+                update_post_meta($attachmentId, self::REMOTE_META_KEY, $previousRemote);
+            } else {
+                delete_post_meta($attachmentId, self::REMOTE_META_KEY);
+            }
+
+            $this->cleanupFailedOffload($attachmentId, $remote, 'PurePress 无法保存远端媒体状态，本地文件已保留。');
+            return $originalData;
+        }
+
         delete_post_meta($attachmentId, self::ERROR_META_KEY);
-        $this->deleteLocalFiles($localFiles, (string) $uploadDir['basedir']);
+        $this->scheduleLocalCleanup($attachmentId, $data, $localFiles, (string) $uploadDir['basedir']);
 
         return $data;
     }
@@ -200,7 +257,9 @@ final class S3MediaModule implements ModuleInterface
      */
     public function syncUpdatedAttachmentMetadata(mixed $data, int $attachmentId): mixed
     {
-        if (! is_array($data) || ! $this->isConfigured() || ! $this->hasRemoteMeta($attachmentId)) {
+        $existingRemote = $this->remoteMetadata($attachmentId);
+
+        if (! is_array($data) || $existingRemote === [] || ! $this->hasClientConfiguration()) {
             return $data;
         }
 
@@ -218,27 +277,53 @@ final class S3MediaModule implements ModuleInterface
             return $data;
         }
 
-        $existingRemote = get_post_meta($attachmentId, self::REMOTE_META_KEY, true);
-        $existingFiles = is_array($existingRemote) && isset($existingRemote['files']) && is_array($existingRemote['files'])
-            ? $existingRemote['files']
+        $existingFiles = $existingRemote['files'];
+        $remoteFiles = $existingFiles;
+        $previousKeys = isset($remoteFiles['previous']) && is_array($remoteFiles['previous'])
+            ? $this->flattenKeys($remoteFiles['previous'])
             : [];
-        $remoteFiles = [];
+        unset($remoteFiles['previous']);
         $localFiles = [];
+        $uploadErrors = [];
+        $stateChanged = false;
         $mainPath = $this->absolutePath($mainRelativePath, $uploadDir);
 
         if (is_readable($mainPath)) {
-            $mainUpload = $this->ensureRemoteFile($mainPath, $mainRelativePath, (string) get_post_mime_type($attachmentId));
+            $mainUpload = $this->ensureRemoteFile(
+                $mainPath,
+                $mainRelativePath,
+                (string) get_post_mime_type($attachmentId),
+                $existingRemote
+            );
 
             if (! $mainUpload['success']) {
-                update_post_meta($attachmentId, self::ERROR_META_KEY, $mainUpload['message']);
-                return $data;
-            }
+                $oldKey = $remoteFiles['original'] ?? '';
 
-            $remoteFiles['original'] = $mainUpload['key'];
-            $localFiles[] = $mainPath;
+                if (is_string($oldKey) && $oldKey !== '') {
+                    $previousKeys[] = $oldKey;
+                }
+
+                unset($remoteFiles['original']);
+                $uploadErrors[] = $mainUpload['message'];
+                $stateChanged = true;
+            } else {
+                $oldKey = $remoteFiles['original'] ?? '';
+
+                if (is_string($oldKey) && $oldKey !== '' && $oldKey !== $mainUpload['key']) {
+                    $previousKeys[] = $oldKey;
+                }
+
+                $remoteFiles['original'] = $mainUpload['key'];
+                $localFiles[] = $mainPath;
+                $stateChanged = true;
+            }
         }
 
         if (isset($data['sizes']) && is_array($data['sizes'])) {
+            if (! isset($remoteFiles['sizes']) || ! is_array($remoteFiles['sizes'])) {
+                $remoteFiles['sizes'] = [];
+            }
+
             foreach ($data['sizes'] as $sizeName => $sizeData) {
                 if (! is_array($sizeData) || empty($sizeData['file']) || ! is_string($sizeData['file'])) {
                     continue;
@@ -251,15 +336,35 @@ final class S3MediaModule implements ModuleInterface
                     continue;
                 }
 
-                $sizeUpload = $this->ensureRemoteFile($sizePath, $sizeRelativePath, (string) ($sizeData['mime-type'] ?? get_post_mime_type($attachmentId)));
+                $sizeUpload = $this->ensureRemoteFile(
+                    $sizePath,
+                    $sizeRelativePath,
+                    (string) ($sizeData['mime-type'] ?? get_post_mime_type($attachmentId)),
+                    $existingRemote
+                );
 
                 if (! $sizeUpload['success']) {
-                    update_post_meta($attachmentId, self::ERROR_META_KEY, $sizeUpload['message']);
+                    $oldKey = $remoteFiles['sizes'][(string) $sizeName] ?? '';
+
+                    if (is_string($oldKey) && $oldKey !== '') {
+                        $previousKeys[] = $oldKey;
+                    }
+
+                    unset($remoteFiles['sizes'][(string) $sizeName]);
+                    $uploadErrors[] = $sizeUpload['message'];
+                    $stateChanged = true;
                     continue;
+                }
+
+                $oldKey = $remoteFiles['sizes'][(string) $sizeName] ?? '';
+
+                if (is_string($oldKey) && $oldKey !== '' && $oldKey !== $sizeUpload['key']) {
+                    $previousKeys[] = $oldKey;
                 }
 
                 $remoteFiles['sizes'][(string) $sizeName] = $sizeUpload['key'];
                 $localFiles[] = $sizePath;
+                $stateChanged = true;
             }
         }
 
@@ -268,37 +373,79 @@ final class S3MediaModule implements ModuleInterface
             $originalPath = $this->absolutePath($originalRelativePath, $uploadDir);
 
             if (is_readable($originalPath)) {
-                $originalUpload = $this->ensureRemoteFile($originalPath, $originalRelativePath, (string) get_post_mime_type($attachmentId));
+                $originalUpload = $this->ensureRemoteFile(
+                    $originalPath,
+                    $originalRelativePath,
+                    (string) get_post_mime_type($attachmentId),
+                    $existingRemote
+                );
 
-                if ($originalUpload['success']) {
+                if (! $originalUpload['success']) {
+                    $oldKey = $remoteFiles['original_image'] ?? '';
+
+                    if (is_string($oldKey) && $oldKey !== '') {
+                        $previousKeys[] = $oldKey;
+                    }
+
+                    unset($remoteFiles['original_image']);
+                    $uploadErrors[] = $originalUpload['message'];
+                    $stateChanged = true;
+                } else {
+                    $oldKey = $remoteFiles['original_image'] ?? '';
+
+                    if (is_string($oldKey) && $oldKey !== '' && $oldKey !== $originalUpload['key']) {
+                        $previousKeys[] = $oldKey;
+                    }
+
                     $remoteFiles['original_image'] = $originalUpload['key'];
                     $localFiles[] = $originalPath;
+                    $stateChanged = true;
                 }
             }
         }
 
-        if ($remoteFiles === []) {
+        if (! $stateChanged) {
             return $data;
         }
 
-        $previousKeys = array_values(array_diff($this->flattenKeys($existingFiles), $this->flattenKeys($remoteFiles)));
+        if (isset($remoteFiles['sizes']) && is_array($remoteFiles['sizes']) && $remoteFiles['sizes'] === []) {
+            unset($remoteFiles['sizes']);
+        }
+
+        $previousKeys = array_values(
+            array_unique(
+                array_diff($previousKeys, $this->flattenKeys($remoteFiles))
+            )
+        );
 
         if ($previousKeys !== []) {
             $remoteFiles['previous'] = $previousKeys;
         }
 
-        update_post_meta(
+        $updatedRemote = $existingRemote;
+        $updatedRemote['files'] = $remoteFiles;
+
+        if (! $this->storePostMeta($attachmentId, self::REMOTE_META_KEY, $updatedRemote)) {
+            update_post_meta($attachmentId, self::ERROR_META_KEY, 'PurePress 无法保存更新后的远端媒体状态，本地工作文件已保留。');
+            return $data;
+        }
+
+        if ($uploadErrors === []) {
+            delete_post_meta($attachmentId, self::ERROR_META_KEY);
+        } else {
+            update_post_meta(
+                $attachmentId,
+                self::ERROR_META_KEY,
+                implode(' ', array_values(array_unique(array_filter($uploadErrors))))
+            );
+        }
+
+        $this->scheduleLocalCleanup(
             $attachmentId,
-            self::REMOTE_META_KEY,
-            [
-                'bucket' => (string) $this->settings()['bucket'],
-                'path_prefix' => $this->pathPrefix(),
-                'public_base_url' => (string) ($this->settings()['public_base_url'] ?? ''),
-                'files' => $remoteFiles,
-            ]
+            $data,
+            array_merge($localFiles, $this->downloadedEditFiles),
+            (string) $uploadDir['basedir']
         );
-        delete_post_meta($attachmentId, self::ERROR_META_KEY);
-        $this->deleteLocalFiles(array_merge($localFiles, $this->downloadedEditFiles), (string) $uploadDir['basedir']);
         $this->downloadedEditFiles = [];
 
         return $data;
@@ -312,13 +459,16 @@ final class S3MediaModule implements ModuleInterface
      */
     public function remoteAttachmentUrl(string|false $url, int $attachmentId): string|false
     {
-        $relativePath = $this->attachmentRelativePath($attachmentId);
+        $remote = $this->remoteMetadata($attachmentId);
 
-        if ($relativePath === '' || ! $this->hasRemoteMeta($attachmentId)) {
+        if ($remote === []) {
             return $url;
         }
 
-        return $this->publicUrl($relativePath);
+        $originalKey = $remote['files']['original'] ?? '';
+        $remoteUrl = is_string($originalKey) ? $this->publicUrlForObjectKey($originalKey, $remote) : '';
+
+        return $remoteUrl !== '' ? $remoteUrl : $url;
     }
 
     /**
@@ -352,7 +502,9 @@ final class S3MediaModule implements ModuleInterface
      */
     public function remoteImageDownsize(mixed $downsize, int $attachmentId, string|array $size): mixed
     {
-        if ($downsize || ! $this->hasRemoteMeta($attachmentId)) {
+        $remote = $this->remoteMetadata($attachmentId);
+
+        if ($downsize || $remote === []) {
             return $downsize;
         }
 
@@ -366,17 +518,60 @@ final class S3MediaModule implements ModuleInterface
             $sizeData = $metadata['sizes'][$size];
 
             if (! empty($sizeData['file']) && is_string($sizeData['file'])) {
-                return [
-                    $this->publicUrl($this->relativeSiblingPath((string) $metadata['file'], $sizeData['file'])),
-                    (int) ($sizeData['width'] ?? 0),
-                    (int) ($sizeData['height'] ?? 0),
-                    true,
-                ];
+                $sizeKey = $remote['files']['sizes'][$size] ?? '';
+                $remoteUrl = is_string($sizeKey) ? $this->publicUrlForObjectKey($sizeKey, $remote) : '';
+
+                if ($remoteUrl === '') {
+                    $remoteUrl = $this->localUploadUrl(
+                        $this->relativeSiblingPath((string) $metadata['file'], $sizeData['file'])
+                    );
+                }
+
+                if ($remoteUrl !== '') {
+                    return [
+                        $remoteUrl,
+                        (int) ($sizeData['width'] ?? 0),
+                        (int) ($sizeData['height'] ?? 0),
+                        true,
+                    ];
+                }
             }
         }
 
+        if (is_array($size) && function_exists('image_get_intermediate_size')) {
+            $intermediate = image_get_intermediate_size($attachmentId, $size);
+
+            if (is_array($intermediate) && ! empty($intermediate['file']) && is_string($intermediate['file'])) {
+                $sizeName = $this->metadataSizeNameForFile($metadata, $intermediate['file']);
+                $sizeKey = $sizeName !== '' ? ($remote['files']['sizes'][$sizeName] ?? '') : '';
+                $imageUrl = is_string($sizeKey) ? $this->publicUrlForObjectKey($sizeKey, $remote) : '';
+
+                if ($imageUrl === '') {
+                    $imageUrl = $this->localUploadUrl(
+                        $this->relativeSiblingPath((string) $metadata['file'], $intermediate['file'])
+                    );
+                }
+
+                if ($imageUrl !== '') {
+                    return [
+                        $imageUrl,
+                        (int) ($intermediate['width'] ?? 0),
+                        (int) ($intermediate['height'] ?? 0),
+                        true,
+                    ];
+                }
+            }
+        }
+
+        $originalKey = $remote['files']['original'] ?? '';
+        $remoteUrl = is_string($originalKey) ? $this->publicUrlForObjectKey($originalKey, $remote) : '';
+
+        if ($remoteUrl === '') {
+            return $downsize;
+        }
+
         return [
-            $this->publicUrl((string) $metadata['file']),
+            $remoteUrl,
             (int) ($metadata['width'] ?? 0),
             (int) ($metadata['height'] ?? 0),
             false,
@@ -398,9 +593,15 @@ final class S3MediaModule implements ModuleInterface
     {
         unset($sizeArray, $imageSrc, $imageMeta);
 
-        if ($attachmentId <= 0 || ! $this->hasRemoteMeta($attachmentId)) {
+        $remote = $attachmentId > 0 ? $this->remoteMetadata($attachmentId) : [];
+
+        if ($remote === []) {
             return $sources;
         }
+
+        $activeFiles = $remote['files'];
+        unset($activeFiles['previous']);
+        $activeKeys = $this->flattenKeys($activeFiles);
 
         foreach ($sources as $width => $source) {
             if (! is_array($source) || empty($source['url']) || ! is_string($source['url'])) {
@@ -413,7 +614,19 @@ final class S3MediaModule implements ModuleInterface
                 continue;
             }
 
-            $source['url'] = $this->publicUrl($relativePath);
+            $objectKey = $this->objectKey($relativePath, $remote);
+
+            if (! in_array($objectKey, $activeKeys, true)) {
+                continue;
+            }
+
+            $remoteUrl = $this->publicUrlForObjectKey($objectKey, $remote);
+
+            if ($remoteUrl === '') {
+                continue;
+            }
+
+            $source['url'] = $remoteUrl;
             $sources[$width] = $source;
         }
 
@@ -460,7 +673,9 @@ final class S3MediaModule implements ModuleInterface
      */
     public function loadRemoteImageForEdit(string|false $filepath, int $attachmentId, string|array $size): string|false
     {
-        if (! $this->hasRemoteMeta($attachmentId) || ! $this->isConfigured()) {
+        $remote = $this->remoteMetadata($attachmentId);
+
+        if ($remote === []) {
             return $filepath;
         }
 
@@ -492,11 +707,19 @@ final class S3MediaModule implements ModuleInterface
             return $filepath;
         }
 
+        $objectKey = $this->objectKey($relativePath, $remote);
+        $activeFiles = $remote['files'];
+        unset($activeFiles['previous']);
+
+        if (! in_array($objectKey, $this->flattenKeys($activeFiles), true)) {
+            return $filepath;
+        }
+
         try {
             $result = $client->getObject(
                 [
-                    'Bucket' => (string) $this->settings()['bucket'],
-                    'Key' => $this->objectKey($relativePath),
+                    'Bucket' => $this->storageBucket($remote),
+                    'Key' => $objectKey,
                 ]
             );
             $written = file_put_contents($localPath, (string) $result['Body']);
@@ -520,17 +743,50 @@ final class S3MediaModule implements ModuleInterface
      */
     public function cleanupDownloadedEditFiles(): void
     {
-        if ($this->downloadedEditFiles === []) {
-            return;
+        foreach ($this->pendingLocalCleanup as $attachmentId => $cleanup) {
+            $storedMetadata = get_post_meta($attachmentId, '_wp_attachment_metadata', true);
+
+            if ($storedMetadata === $cleanup['metadata'] && $this->remoteMetadata($attachmentId) !== []) {
+                $this->deleteLocalFiles($cleanup['files'], $cleanup['base_dir']);
+                continue;
+            }
+
+            update_post_meta(
+                $attachmentId,
+                self::ERROR_META_KEY,
+                'PurePress 未确认附件元数据已完整写入，本地媒体文件已保留。'
+            );
         }
 
-        $uploadDir = $this->uploadDir();
+        $this->pendingLocalCleanup = [];
 
-        if ($uploadDir !== []) {
-            $this->deleteLocalFiles($this->downloadedEditFiles, (string) $uploadDir['basedir']);
+        if ($this->downloadedEditFiles !== []) {
+            $uploadDir = $this->uploadDir();
+
+            if ($uploadDir !== []) {
+                $this->deleteLocalFiles($this->downloadedEditFiles, (string) $uploadDir['basedir']);
+            }
         }
 
         $this->downloadedEditFiles = [];
+    }
+
+    /**
+     * 推迟本地文件删除，直到 shutdown 时确认 WordPress 已保存最终附件元数据。
+     *
+     * @param int                 $attachmentId 附件 ID。
+     * @param array<string,mixed> $metadata     预期附件元数据。
+     * @param list<string>        $files        待删除本地文件。
+     * @param string              $baseDir      上传目录根路径。
+     */
+    private function scheduleLocalCleanup(int $attachmentId, array $metadata, array $files, string $baseDir): void
+    {
+        $existingFiles = $this->pendingLocalCleanup[$attachmentId]['files'] ?? [];
+        $this->pendingLocalCleanup[$attachmentId] = [
+            'metadata' => $metadata,
+            'files' => array_values(array_unique(array_merge($existingFiles, $files))),
+            'base_dir' => $baseDir,
+        ];
     }
 
     /**
@@ -544,11 +800,13 @@ final class S3MediaModule implements ModuleInterface
      */
     public function moveAttachmentToMediaFolder(mixed $result, int $attachmentId, int $folderId): mixed
     {
-        if (is_wp_error($result) || false === $result || ! $this->hasRemoteMeta($attachmentId)) {
+        $remote = $this->remoteMetadata($attachmentId);
+
+        if (is_wp_error($result) || false === $result || $remote === []) {
             return $result;
         }
 
-        if (! $this->isConfigured()) {
+        if (! $this->hasClientConfiguration()) {
             return new \WP_Error('purepress_s3_not_configured', 'PurePress S3 兼容对象存储尚未完成配置。');
         }
 
@@ -575,22 +833,24 @@ final class S3MediaModule implements ModuleInterface
             return true;
         }
 
-        $remote = get_post_meta($attachmentId, self::REMOTE_META_KEY, true);
-        $remoteFiles = is_array($remote) && isset($remote['files']) && is_array($remote['files'])
-            ? $remote['files']
-            : [];
+        $remoteFiles = $remote['files'];
         $metadata = wp_get_attachment_metadata($attachmentId);
         $metadata = is_array($metadata) ? $metadata : [];
         $updatedMetadata = $this->metadataForMovedAttachment($metadata, $currentRelativePath, $targetRelativePath);
-        $filePairs = $this->remoteFilePairsForMove($currentRelativePath, $targetRelativePath, $metadata, $updatedMetadata, $remoteFiles);
+        $filePairs = $this->remoteFilePairsForMove(
+            $currentRelativePath,
+            $targetRelativePath,
+            $metadata,
+            $updatedMetadata,
+            $remoteFiles,
+            $remote
+        );
 
         if ([] === $filePairs) {
             return new \WP_Error('purepress_s3_missing_remote_files', 'PurePress 无法解析需要移动的远端媒体文件。');
         }
 
-        $bucket = is_array($remote) && isset($remote['bucket']) && is_scalar($remote['bucket'])
-            ? (string) $remote['bucket']
-            : (string) $this->settings()['bucket'];
+        $bucket = $this->storageBucket($remote);
 
         $copiedKeys = [];
 
@@ -609,19 +869,35 @@ final class S3MediaModule implements ModuleInterface
         }
 
         $updatedRemoteFiles = $this->applyMovedRemoteFileKeys($remoteFiles, $filePairs);
+        $updatedRemote = $remote;
+        $updatedRemote['files'] = $updatedRemoteFiles;
+        $attachedStored = $this->storePostMeta($attachmentId, '_wp_attached_file', $targetRelativePath);
+        $metadataStored = $attachedStored
+            && $this->storePostMeta($attachmentId, '_wp_attachment_metadata', $updatedMetadata);
+        $remoteStored = $metadataStored
+            && $this->storePostMeta($attachmentId, self::REMOTE_META_KEY, $updatedRemote);
 
-        update_post_meta($attachmentId, '_wp_attached_file', $targetRelativePath);
-        wp_update_attachment_metadata($attachmentId, $updatedMetadata);
-        update_post_meta(
-            $attachmentId,
-            self::REMOTE_META_KEY,
-            [
-                'bucket' => $bucket,
-                'path_prefix' => $this->pathPrefix(),
-                'public_base_url' => (string) ($this->settings()['public_base_url'] ?? ''),
-                'files' => $updatedRemoteFiles,
-            ]
-        );
+        if (! $attachedStored || ! $metadataStored || ! $remoteStored) {
+            $attachedRestored = $this->storePostMeta($attachmentId, '_wp_attached_file', $currentRelativePath);
+            $metadataRestored = $this->storePostMeta($attachmentId, '_wp_attachment_metadata', $metadata);
+            $remoteRestored = $this->storePostMeta($attachmentId, self::REMOTE_META_KEY, $remote);
+            $stateRestored = $attachedRestored && $metadataRestored && $remoteRestored;
+
+            if ($stateRestored) {
+                $this->deleteRemoteKeys($client, $bucket, $copiedKeys);
+            }
+
+            $stateError = new \WP_Error(
+                'purepress_s3_state_persistence_failed',
+                $stateRestored
+                    ? 'PurePress 无法保存媒体移动状态，远端复制已回滚。'
+                    : 'PurePress 无法保存或回滚媒体移动状态；源与目标对象均已保留，请立即检查该附件。'
+            );
+            update_post_meta($attachmentId, self::ERROR_META_KEY, $stateError->get_error_message());
+
+            return $stateError;
+        }
+
         delete_post_meta($attachmentId, self::ERROR_META_KEY);
 
         $staleKeys = [];
@@ -651,33 +927,24 @@ final class S3MediaModule implements ModuleInterface
     {
         unset($post);
 
-        $remote = get_post_meta($attachmentId, self::REMOTE_META_KEY, true);
+        $remote = $this->remoteMetadata($attachmentId);
 
-        if (! is_array($remote) || empty($remote['files']) || ! is_array($remote['files'])) {
+        if ($remote === []) {
             return;
         }
 
         $keys = $this->flattenKeys($remote['files']);
 
-        if ([] === $keys || null === $this->client()) {
+        $client = $this->client();
+
+        if ([] === $keys || null === $client) {
             return;
         }
 
-        try {
-            $this->client()->deleteObjects(
-                [
-                    'Bucket' => (string) ($remote['bucket'] ?? $this->settings()['bucket']),
-                    'Delete' => [
-                        'Objects' => array_map(
-                            static fn (string $key): array => ['Key' => $key],
-                            array_values(array_unique($keys))
-                        ),
-                        'Quiet' => true,
-                    ],
-                ]
-            );
-        } catch (Throwable $throwable) {
-            update_post_meta($attachmentId, self::ERROR_META_KEY, $throwable->getMessage());
+        $deleteError = $this->deleteRemoteKeys($client, $this->storageBucket($remote), $keys);
+
+        if ($deleteError instanceof \WP_Error) {
+            update_post_meta($attachmentId, self::ERROR_META_KEY, $deleteError->get_error_message());
         }
     }
 
@@ -688,7 +955,30 @@ final class S3MediaModule implements ModuleInterface
      */
     private function hasRemoteMeta(int $attachmentId): bool
     {
-        return is_array(get_post_meta($attachmentId, self::REMOTE_META_KEY, true));
+        return $this->remoteMetadata($attachmentId) !== [];
+    }
+
+    /**
+     * 读取并验证附件的远端存储元数据。
+     *
+     * @param int $attachmentId 附件 ID。
+     *
+     * @return array<string,mixed>
+     */
+    private function remoteMetadata(int $attachmentId): array
+    {
+        $remote = get_post_meta($attachmentId, self::REMOTE_META_KEY, true);
+
+        if (
+            ! is_array($remote)
+            || ! isset($remote['files'])
+            || ! is_array($remote['files'])
+            || $this->flattenKeys($remote['files']) === []
+        ) {
+            return [];
+        }
+
+        return $remote;
     }
 
     /**
@@ -711,17 +1001,31 @@ final class S3MediaModule implements ModuleInterface
      * @param array<string,mixed> $sourceMetadata      当前附件元数据。
      * @param array<string,mixed> $targetMetadata      目标附件元数据。
      * @param array<string,mixed> $remoteFiles         远端文件元数据。
+     * @param array<string,mixed> $storage             附件远端存储信息。
      *
      * @return list<array{kind: string, name: string, source_key: string, target_key: string}>
      */
-    private function remoteFilePairsForMove(string $currentRelativePath, string $targetRelativePath, array $sourceMetadata, array $targetMetadata, array $remoteFiles): array
+    private function remoteFilePairsForMove(
+        string $currentRelativePath,
+        string $targetRelativePath,
+        array $sourceMetadata,
+        array $targetMetadata,
+        array $remoteFiles,
+        array $storage
+    ): array
     {
+        $mainSourceKey = $this->remoteFileKey($remoteFiles, 'original', '');
+
+        if ($mainSourceKey === '') {
+            return [];
+        }
+
         $filePairs = [
             [
                 'kind' => 'original',
                 'name' => '',
-                'source_key' => $this->remoteFileKey($remoteFiles, 'original', '', $currentRelativePath),
-                'target_key' => $this->objectKey($targetRelativePath),
+                'source_key' => $mainSourceKey,
+                'target_key' => $this->objectKey($targetRelativePath, $storage),
             ],
         ];
 
@@ -734,17 +1038,17 @@ final class S3MediaModule implements ModuleInterface
                 $targetSizeFile = isset($targetMetadata['sizes'][$sizeName]['file']) && is_string($targetMetadata['sizes'][$sizeName]['file'])
                     ? $targetMetadata['sizes'][$sizeName]['file']
                     : $sizeData['file'];
+                $sourceKey = $this->remoteFileKey($remoteFiles, 'size', (string) $sizeName);
+
+                if ($sourceKey === '') {
+                    return [];
+                }
 
                 $filePairs[] = [
                     'kind' => 'size',
                     'name' => (string) $sizeName,
-                    'source_key' => $this->remoteFileKey(
-                        $remoteFiles,
-                        'size',
-                        (string) $sizeName,
-                        $this->relativeSiblingPath($currentRelativePath, $sizeData['file'])
-                    ),
-                    'target_key' => $this->objectKey($this->relativeSiblingPath($targetRelativePath, $targetSizeFile)),
+                    'source_key' => $sourceKey,
+                    'target_key' => $this->objectKey($this->relativeSiblingPath($targetRelativePath, $targetSizeFile), $storage),
                 ];
             }
         }
@@ -753,17 +1057,17 @@ final class S3MediaModule implements ModuleInterface
             $targetOriginalFile = ! empty($targetMetadata['original_image']) && is_string($targetMetadata['original_image'])
                 ? $targetMetadata['original_image']
                 : $sourceMetadata['original_image'];
+            $sourceKey = $this->remoteFileKey($remoteFiles, 'original_image', '');
+
+            if ($sourceKey === '') {
+                return [];
+            }
 
             $filePairs[] = [
                 'kind' => 'original_image',
                 'name' => '',
-                'source_key' => $this->remoteFileKey(
-                    $remoteFiles,
-                    'original_image',
-                    '',
-                    $this->relativeSiblingPath($currentRelativePath, $sourceMetadata['original_image'])
-                ),
-                'target_key' => $this->objectKey($this->relativeSiblingPath($targetRelativePath, $targetOriginalFile)),
+                'source_key' => $sourceKey,
+                'target_key' => $this->objectKey($this->relativeSiblingPath($targetRelativePath, $targetOriginalFile), $storage),
             ];
         }
 
@@ -837,24 +1141,23 @@ final class S3MediaModule implements ModuleInterface
     }
 
     /**
-     * 读取远端文件 Key，缺失时根据相对路径回退生成。
+     * 读取已经确认存在的远端文件 Key。
      *
      * @param array<string,mixed> $remoteFiles  远端文件元数据。
      * @param string              $kind         文件类型。
      * @param string              $sizeName     图片尺寸名称。
-     * @param string              $relativePath 文件相对路径。
      */
-    private function remoteFileKey(array $remoteFiles, string $kind, string $sizeName, string $relativePath): string
+    private function remoteFileKey(array $remoteFiles, string $kind, string $sizeName): string
     {
         if ($kind === 'size') {
             $key = $remoteFiles['sizes'][$sizeName] ?? '';
 
-            return is_string($key) && $key !== '' ? $key : $this->objectKey($relativePath);
+            return is_string($key) ? $this->sanitizeRelativePath($key) : '';
         }
 
         $key = $remoteFiles[$kind] ?? '';
 
-        return is_string($key) && $key !== '' ? $key : $this->objectKey($relativePath);
+        return is_string($key) ? $this->sanitizeRelativePath($key) : '';
     }
 
     /**
@@ -927,21 +1230,28 @@ final class S3MediaModule implements ModuleInterface
             return null;
         }
 
-        try {
-            $client->deleteObjects(
-                [
-                    'Bucket' => $bucket,
-                    'Delete' => [
-                        'Objects' => array_map(
-                            static fn (string $key): array => ['Key' => $key],
-                            $keys
-                        ),
-                        'Quiet' => true,
-                    ],
-                ]
-            );
-        } catch (Throwable $throwable) {
-            return new \WP_Error('purepress_s3_delete_failed', 'PurePress 清理旧远端媒体文件失败：' . $throwable->getMessage());
+        foreach (array_chunk($keys, 1000) as $keyBatch) {
+            try {
+                $result = $client->deleteObjects(
+                    [
+                        'Bucket' => $bucket,
+                        'Delete' => [
+                            'Objects' => array_map(
+                                static fn (string $key): array => ['Key' => $key],
+                                $keyBatch
+                            ),
+                            'Quiet' => true,
+                        ],
+                    ]
+                );
+                $errors = $result['Errors'] ?? [];
+
+                if (is_array($errors) && $errors !== []) {
+                    return new \WP_Error('purepress_s3_delete_failed', 'PurePress 清理旧远端媒体文件时，对象存储返回了部分失败。');
+                }
+            } catch (Throwable $throwable) {
+                return new \WP_Error('purepress_s3_delete_failed', 'PurePress 清理旧远端媒体文件失败：' . $throwable->getMessage());
+            }
         }
 
         return null;
@@ -964,22 +1274,23 @@ final class S3MediaModule implements ModuleInterface
      * @param string $absolutePath 本地绝对路径。
      * @param string $relativePath 相对上传目录的路径。
      * @param string $contentType  文件 MIME 类型。
+     * @param array<string,mixed> $storage 远端存储信息。
      *
      * @return array{success: bool, key: string, message: string}
      */
-    private function ensureRemoteFile(string $absolutePath, string $relativePath, string $contentType): array
+    private function ensureRemoteFile(string $absolutePath, string $relativePath, string $contentType, array $storage = []): array
     {
-        $normalizedPath = $this->normalizePath($absolutePath);
+        $cacheKey = $this->uploadCacheKey($absolutePath, $relativePath, $storage);
 
-        if (isset($this->uploadedFiles[$normalizedPath])) {
+        if (isset($this->uploadedFiles[$cacheKey])) {
             return [
                 'success' => true,
-                'key' => $this->uploadedFiles[$normalizedPath],
+                'key' => $this->uploadedFiles[$cacheKey],
                 'message' => '',
             ];
         }
 
-        return $this->uploadFile($absolutePath, $relativePath, $contentType);
+        return $this->uploadFile($absolutePath, $relativePath, $contentType, $storage);
     }
 
     /**
@@ -988,10 +1299,11 @@ final class S3MediaModule implements ModuleInterface
      * @param string $absolutePath 本地绝对路径。
      * @param string $relativePath 相对上传目录的路径。
      * @param string $contentType  文件 MIME 类型。
+     * @param array<string,mixed> $storage 远端存储信息。
      *
      * @return array{success: bool, key: string, message: string}
      */
-    private function uploadFile(string $absolutePath, string $relativePath, string $contentType): array
+    private function uploadFile(string $absolutePath, string $relativePath, string $contentType, array $storage = []): array
     {
         if (! is_readable($absolutePath)) {
             return [
@@ -1011,9 +1323,9 @@ final class S3MediaModule implements ModuleInterface
             ];
         }
 
-        $key = $this->objectKey($relativePath);
+        $key = $this->objectKey($relativePath, $storage);
         $parameters = [
-            'Bucket' => (string) $this->settings()['bucket'],
+            'Bucket' => $this->storageBucket($storage),
             'Key' => $key,
             'SourceFile' => $absolutePath,
         ];
@@ -1032,13 +1344,32 @@ final class S3MediaModule implements ModuleInterface
             ];
         }
 
-        $this->uploadedFiles[$this->normalizePath($absolutePath)] = $key;
+        $this->uploadedFiles[$this->uploadCacheKey($absolutePath, $relativePath, $storage)] = $key;
 
         return [
             'success' => true,
             'key' => $key,
             'message' => '',
         ];
+    }
+
+    /**
+     * 生成包含本地文件、Bucket 与目标 Key 的请求级上传缓存键。
+     *
+     * @param string              $absolutePath 本地绝对路径。
+     * @param string              $relativePath 目标相对路径。
+     * @param array<string,mixed> $storage      远端存储信息。
+     */
+    private function uploadCacheKey(string $absolutePath, string $relativePath, array $storage): string
+    {
+        return hash(
+            'sha256',
+            $this->normalizePath($absolutePath)
+                . "\0"
+                . $this->storageBucket($storage)
+                . "\0"
+                . $this->objectKey($relativePath, $storage)
+        );
     }
 
     /**
@@ -1055,7 +1386,7 @@ final class S3MediaModule implements ModuleInterface
             return null;
         }
 
-        if (! $this->isConfigured()) {
+        if (! $this->hasClientConfiguration()) {
             $this->clientError = 'PurePress S3 兼容对象存储尚未完成配置。';
             return null;
         }
@@ -1097,9 +1428,19 @@ final class S3MediaModule implements ModuleInterface
         $settings = $this->settings();
 
         return (string) ($settings['bucket'] ?? '') !== ''
-            && (string) ($settings['access_key'] ?? '') !== ''
-            && (string) ($settings['secret_key'] ?? '') !== ''
+            && $this->hasClientConfiguration()
             && (string) ($settings['public_base_url'] ?? '') !== '';
+    }
+
+    /**
+     * 判断是否具备访问历史远端对象所需的凭据。
+     */
+    private function hasClientConfiguration(): bool
+    {
+        $settings = $this->settings();
+
+        return (string) ($settings['access_key'] ?? '') !== ''
+            && (string) ($settings['secret_key'] ?? '') !== '';
     }
 
     /**
@@ -1233,39 +1574,84 @@ final class S3MediaModule implements ModuleInterface
     }
 
     /**
+     * 根据附件元数据中的文件名查找尺寸名称。
+     *
+     * @param array<string,mixed> $metadata 附件元数据。
+     * @param string              $filename 派生文件名。
+     */
+    private function metadataSizeNameForFile(array $metadata, string $filename): string
+    {
+        $sizes = isset($metadata['sizes']) && is_array($metadata['sizes']) ? $metadata['sizes'] : [];
+
+        foreach ($sizes as $sizeName => $sizeData) {
+            if (is_array($sizeData) && isset($sizeData['file']) && $sizeData['file'] === $filename) {
+                return (string) $sizeName;
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * 生成仍保留在本地上传目录中的文件 URL。
+     *
+     * @param string $relativePath 相对上传目录路径。
+     */
+    private function localUploadUrl(string $relativePath): string
+    {
+        $uploadDir = $this->uploadDir();
+        $baseUrl = isset($uploadDir['baseurl']) && is_scalar($uploadDir['baseurl'])
+            ? rtrim((string) $uploadDir['baseurl'], '/')
+            : '';
+        $relativePath = $this->sanitizeRelativePath($relativePath);
+
+        return $baseUrl !== '' && $relativePath !== '' ? $baseUrl . '/' . $relativePath : '';
+    }
+
+    /**
      * 生成远端对象 Key。
      *
      * @param string $relativePath 相对上传目录路径。
      */
-    private function objectKey(string $relativePath): string
+    private function objectKey(string $relativePath, array $storage = []): string
     {
-        $prefix = $this->pathPrefix();
+        $prefix = $this->pathPrefix($storage);
         $relativePath = $this->sanitizeRelativePath($relativePath);
 
         return $prefix !== '' ? $prefix . '/' . $relativePath : $relativePath;
     }
 
     /**
-     * 生成远端公开访问 URL。
+     * 根据已保存的对象 Key 生成公开 URL。
      *
-     * @param string $relativePath 相对上传目录路径。
+     * @param string              $objectKey 对象 Key。
+     * @param array<string,mixed> $storage   远端存储元数据。
      */
-    private function publicUrl(string $relativePath): string
+    private function publicUrlForObjectKey(string $objectKey, array $storage = []): string
     {
-        $settings = $this->settings();
-        $baseUrl = rtrim((string) ($settings['public_base_url'] ?? ''), '/');
-        $urlPrefix = $this->pathPrefix();
-        $relativePath = $this->sanitizeRelativePath($relativePath);
-        $path = $urlPrefix !== '' ? $urlPrefix . '/' . $relativePath : $relativePath;
+        $baseUrl = $this->publicBaseUrl($storage);
+        $objectKey = $this->sanitizeRelativePath($objectKey);
 
-        return $baseUrl . '/' . $path;
+        if ($baseUrl === '' || $objectKey === '') {
+            return '';
+        }
+
+        return $baseUrl . '/' . $objectKey;
     }
 
     /**
      * 获取远端对象和公开 URL 共用的路径前缀。
      */
-    private function pathPrefix(): string
+    private function pathPrefix(array $storage = []): string
     {
+        if (array_key_exists('path_prefix', $storage) && is_scalar($storage['path_prefix'])) {
+            return $this->sanitizeRelativePath((string) $storage['path_prefix']);
+        }
+
+        if (array_key_exists('object_prefix', $storage) && is_scalar($storage['object_prefix'])) {
+            return $this->sanitizeRelativePath((string) $storage['object_prefix']);
+        }
+
         $settings = $this->settings();
 
         if (isset($settings['path_prefix']) && is_scalar($settings['path_prefix'])) {
@@ -1280,6 +1666,88 @@ final class S3MediaModule implements ModuleInterface
     }
 
     /**
+     * 获取附件实际所在 Bucket；历史附件优先使用写入时保存的值。
+     *
+     * @param array<string,mixed> $storage 远端存储元数据。
+     */
+    private function storageBucket(array $storage = []): string
+    {
+        if (isset($storage['bucket']) && is_scalar($storage['bucket']) && trim((string) $storage['bucket']) !== '') {
+            return trim((string) $storage['bucket']);
+        }
+
+        return trim((string) ($this->settings()['bucket'] ?? ''));
+    }
+
+    /**
+     * 获取附件写入时使用的公开地址。
+     *
+     * @param array<string,mixed> $storage 远端存储元数据。
+     */
+    private function publicBaseUrl(array $storage = []): string
+    {
+        if (
+            isset($storage['public_base_url'])
+            && is_scalar($storage['public_base_url'])
+            && trim((string) $storage['public_base_url']) !== ''
+        ) {
+            return rtrim(trim((string) $storage['public_base_url']), '/');
+        }
+
+        return rtrim(trim((string) ($this->settings()['public_base_url'] ?? '')), '/');
+    }
+
+    /**
+     * 保存文章元数据并确认数据库中的最终值。
+     *
+     * `update_post_meta()` 在“值未变化”时也会返回 false，因此通过回读判断，避免
+     * 把正常幂等写入误判为故障。
+     *
+     * @param int    $postId 文章 ID。
+     * @param string $key    元数据键。
+     * @param mixed  $value  待保存值。
+     */
+    private function storePostMeta(int $postId, string $key, mixed $value): bool
+    {
+        update_post_meta($postId, $key, $value);
+
+        return get_post_meta($postId, $key, true) === $value;
+    }
+
+    /**
+     * 清理一次未完成接管产生的远端对象并记录失败原因。
+     *
+     * @param int                 $attachmentId 附件 ID。
+     * @param array<string,mixed> $remote       本次远端状态。
+     * @param string              $message      原始失败原因。
+     */
+    private function cleanupFailedOffload(int $attachmentId, array $remote, string $message): void
+    {
+        $keys = isset($remote['files']) && is_array($remote['files'])
+            ? $this->flattenKeys($remote['files'])
+            : [];
+        $client = $this->client();
+
+        if ($client instanceof S3Client && $keys !== []) {
+            $deleteError = $this->deleteRemoteKeys($client, $this->storageBucket($remote), $keys);
+
+            if ($deleteError instanceof \WP_Error) {
+                $message .= ' ' . $deleteError->get_error_message();
+            }
+        }
+
+        if ($keys !== []) {
+            foreach ($this->uploadedFiles as $localPath => $uploadedKey) {
+                if (in_array($uploadedKey, $keys, true)) {
+                    unset($this->uploadedFiles[$localPath]);
+                }
+            }
+        }
+
+        update_post_meta($attachmentId, self::ERROR_META_KEY, $message);
+    }
+
+    /**
      * 清理本地工作文件。
      *
      * @param list<string> $files   本地文件列表。
@@ -1288,6 +1756,11 @@ final class S3MediaModule implements ModuleInterface
     private function deleteLocalFiles(array $files, string $baseDir): void
     {
         $baseDir = rtrim($this->normalizePath($baseDir), '/');
+
+        if ($baseDir === '' || ! is_dir($baseDir)) {
+            return;
+        }
+
         $directories = [];
 
         foreach (array_values(array_unique($files)) as $file) {

@@ -19,7 +19,7 @@ final class RegistrationEmailVerificationStore
 {
     public const string CLEANUP_HOOK = 'purepress_cleanup_pending_registrations';
 
-    private const string SCHEMA_VERSION = '1';
+    private const string SCHEMA_VERSION = '2';
 
     /**
      * 确保注册邮箱验证表存在。
@@ -67,7 +67,7 @@ final class RegistrationEmailVerificationStore
             ) {$charsetCollate};"
         );
 
-        if (function_exists('update_option')) {
+        if (function_exists('update_option') && self::schemaIsCurrent()) {
             update_option(OptionKeys::registrationEmailVerificationSchemaVersion(), self::SCHEMA_VERSION, false);
         }
     }
@@ -284,7 +284,7 @@ final class RegistrationEmailVerificationStore
 
         $wpdb->query(
             $wpdb->prepare(
-                'DELETE FROM ' . self::tableName() . ' WHERE expires_at < %s',
+                'DELETE FROM ' . self::tableName() . ' WHERE expires_at <= %s',
                 $this->mysqlTime(time())
             )
         );
@@ -299,7 +299,7 @@ final class RegistrationEmailVerificationStore
     {
         $expiresAt = isset($pending['expires_at']) && is_scalar($pending['expires_at']) ? (string) $pending['expires_at'] : '';
 
-        return $expiresAt === '' || strtotime($expiresAt) <= time();
+        return $expiresAt === '' || strtotime($expiresAt . ' UTC') <= time();
     }
 
     /**
@@ -344,5 +344,66 @@ final class RegistrationEmailVerificationStore
         global $wpdb;
 
         return $wpdb->prefix . 'purepress_pending_registrations';
+    }
+
+    /**
+     * 确认待验证表及 token 唯一索引已经真正创建。
+     *
+     * dbDelta 失败时不能写入 schema 版本，否则后续请求会永久跳过建表重试。
+     */
+    private static function schemaIsCurrent(): bool
+    {
+        global $wpdb;
+
+        if (! isset($wpdb) || ! method_exists($wpdb, 'get_results')) {
+            return false;
+        }
+
+        $columns = $wpdb->get_results('SHOW COLUMNS FROM ' . self::tableName(), ARRAY_A);
+        $columnNames = [];
+
+        if (is_array($columns)) {
+            foreach ($columns as $column) {
+                if (is_array($column) && isset($column['Field']) && is_scalar($column['Field'])) {
+                    $columnNames[] = (string) $column['Field'];
+                }
+            }
+        }
+
+        $requiredColumns = [
+            'id',
+            'user_login',
+            'user_email',
+            'user_login_hash',
+            'user_email_hash',
+            'token_hash',
+            'request_ip',
+            'created_at',
+            'expires_at',
+            'meta',
+        ];
+
+        if (array_diff($requiredColumns, $columnNames) !== []) {
+            return false;
+        }
+
+        $indexes = $wpdb->get_results('SHOW INDEX FROM ' . self::tableName(), ARRAY_A);
+
+        if (! is_array($indexes)) {
+            return false;
+        }
+
+        foreach ($indexes as $index) {
+            if (
+                is_array($index)
+                && ($index['Key_name'] ?? '') === 'token_hash'
+                && (int) ($index['Non_unique'] ?? 1) === 0
+                && ($index['Column_name'] ?? '') === 'token_hash'
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

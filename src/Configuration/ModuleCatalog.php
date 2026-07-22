@@ -127,7 +127,7 @@ if ($query_string != "") {
     set $page_cache_file /__page_cache_disabled__;
 }
 
-if ($http_cache_control ~* "no-cache|no-store") {
+if ($http_cache_control ~* "no-cache|no-store|max-age[[:space:]]*=[[:space:]]*0") {
     set $page_cache_file /__page_cache_disabled__;
 }
 
@@ -135,7 +135,11 @@ if ($http_pragma ~* "no-cache") {
     set $page_cache_file /__page_cache_disabled__;
 }
 
-if ($http_cookie ~* "(wordpress_logged_in_|wordpress_sec_|wp-postpass_|comment_author_)") {
+if ($http_authorization != "") {
+    set $page_cache_file /__page_cache_disabled__;
+}
+
+if ($http_cookie != "") {
     set $page_cache_file /__page_cache_disabled__;
 }
 

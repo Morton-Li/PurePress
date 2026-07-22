@@ -17,7 +17,15 @@ use PurePress\Configuration\OptionKeys;
 
 final class RegistrationRateLimitStore
 {
-    private const string SCHEMA_VERSION = '1';
+    private const string SCHEMA_VERSION = '2';
+
+    /**
+     * 限制范围字段允许的最大长度。
+     *
+     * `guest_comment_email` 等实际范围名称超过了旧表的 16 字符限制；显式保留
+     * 32 字符可以避免严格 SQL 模式写入失败或非严格模式静默截断。
+     */
+    private const int SCOPE_MAX_LENGTH = 32;
 
     /**
      * 确保注册频率限制表存在。
@@ -48,7 +56,7 @@ final class RegistrationRateLimitStore
         dbDelta(
             "CREATE TABLE {$tableName} (
                 id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-                scope varchar(16) NOT NULL,
+                scope varchar(32) NOT NULL,
                 identifier_hash char(64) NOT NULL,
                 window_started_at datetime NOT NULL,
                 attempts int(10) unsigned NOT NULL DEFAULT 0,
@@ -59,9 +67,93 @@ final class RegistrationRateLimitStore
             ) {$charsetCollate};"
         );
 
-        if (function_exists('update_option')) {
+        if (function_exists('update_option') && self::schemaIsCurrent()) {
             update_option(OptionKeys::registrationRateLimitSchemaVersion(), self::SCHEMA_VERSION, false);
         }
+    }
+
+    /**
+     * 原子消费一次频率额度。
+     *
+     * 先尝试创建新的限制窗口；已有窗口则通过带额度条件的单条 UPDATE 完成
+     * “检查并递增”，避免并发请求同时通过 `wouldExceed()` 后再分别写入。
+     * 数据库暂时不可用时保持向后兼容并放行请求，避免把存储故障扩大为注册或评论中断。
+     *
+     * @param string $scope         限制范围，例如 `email`、`ip` 或 `guest_comment_email`。
+     * @param string $identifier    原始标识，例如邮箱或 IP。
+     * @param int    $limit         时间窗口内允许的最大次数。
+     * @param int    $windowSeconds 时间窗口秒数。
+     *
+     * @return bool 本次请求是否获得额度。
+     */
+    public function consume(string $scope, string $identifier, int $limit, int $windowSeconds): bool
+    {
+        global $wpdb;
+
+        $scope = trim($scope);
+        $identifier = trim($identifier);
+        $limit = max(1, $limit);
+        $windowSeconds = max(1, $windowSeconds);
+
+        if (
+            $scope === ''
+            || strlen($scope) > self::SCOPE_MAX_LENGTH
+            || $identifier === ''
+            || ! isset($wpdb)
+            || ! method_exists($wpdb, 'query')
+            || ! method_exists($wpdb, 'prepare')
+        ) {
+            return true;
+        }
+
+        $now = time();
+        $nowMysql = $this->mysqlTime($now);
+        $expiresAt = $this->mysqlTime($now + $windowSeconds);
+        $identifierHash = $this->hashIdentifier($identifier);
+        $tableName = self::tableName();
+        $inserted = $wpdb->query(
+            $wpdb->prepare(
+                "INSERT IGNORE INTO {$tableName}
+                    (scope, identifier_hash, window_started_at, attempts, expires_at)
+                VALUES (%s, %s, %s, 1, %s)",
+                $scope,
+                $identifierHash,
+                $nowMysql,
+                $expiresAt
+            )
+        );
+
+        if ($inserted === 1) {
+            return true;
+        }
+
+        if ($inserted === false) {
+            return true;
+        }
+
+        $updated = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$tableName}
+                SET
+                    window_started_at = IF(expires_at <= %s, %s, window_started_at),
+                    attempts = IF(expires_at <= %s, 1, attempts + 1),
+                    expires_at = IF(expires_at <= %s, %s, expires_at)
+                WHERE scope = %s
+                    AND identifier_hash = %s
+                    AND (expires_at <= %s OR attempts < %d)",
+                $nowMysql,
+                $nowMysql,
+                $nowMysql,
+                $nowMysql,
+                $expiresAt,
+                $scope,
+                $identifierHash,
+                $nowMysql,
+                $limit
+            )
+        );
+
+        return $updated === false || $updated > 0;
     }
 
     /**
@@ -105,53 +197,7 @@ final class RegistrationRateLimitStore
      */
     public function record(string $scope, string $identifier, int $windowSeconds): void
     {
-        global $wpdb;
-
-        if (! isset($wpdb) || ! method_exists($wpdb, 'insert') || ! method_exists($wpdb, 'update')) {
-            return;
-        }
-
-        $row = $this->findRow($scope, $identifier);
-        $now = time();
-        $expiresAt = $this->mysqlTime($now + $windowSeconds);
-
-        if ([] === $row) {
-            $wpdb->insert(
-                self::tableName(),
-                [
-                    'scope' => $scope,
-                    'identifier_hash' => $this->hashIdentifier($identifier),
-                    'window_started_at' => $this->mysqlTime($now),
-                    'attempts' => 1,
-                    'expires_at' => $expiresAt,
-                ],
-                ['%s', '%s', '%s', '%d', '%s']
-            );
-            return;
-        }
-
-        if ($this->isExpired($row)) {
-            $wpdb->update(
-                self::tableName(),
-                [
-                    'window_started_at' => $this->mysqlTime($now),
-                    'attempts' => 1,
-                    'expires_at' => $expiresAt,
-                ],
-                ['id' => (int) ($row['id'] ?? 0)],
-                ['%s', '%d', '%s'],
-                ['%d']
-            );
-            return;
-        }
-
-        $wpdb->update(
-            self::tableName(),
-            ['attempts' => (int) ($row['attempts'] ?? 0) + 1],
-            ['id' => (int) ($row['id'] ?? 0)],
-            ['%d'],
-            ['%d']
-        );
+        $this->consume($scope, $identifier, PHP_INT_MAX, $windowSeconds);
     }
 
     /**
@@ -167,7 +213,7 @@ final class RegistrationRateLimitStore
 
         $wpdb->query(
             $wpdb->prepare(
-                'DELETE FROM ' . self::tableName() . ' WHERE expires_at < %s',
+                'DELETE FROM ' . self::tableName() . ' WHERE expires_at <= %s',
                 $this->mysqlTime(time())
             )
         );
@@ -210,7 +256,7 @@ final class RegistrationRateLimitStore
     {
         $expiresAt = isset($row['expires_at']) && is_scalar($row['expires_at']) ? (string) $row['expires_at'] : '';
 
-        return $expiresAt === '' || strtotime($expiresAt) <= time();
+        return $expiresAt === '' || strtotime($expiresAt . ' UTC') <= time();
     }
 
     /**
@@ -243,5 +289,58 @@ final class RegistrationRateLimitStore
         global $wpdb;
 
         return $wpdb->prefix . 'purepress_registration_rate_limits';
+    }
+
+    /**
+     * 确认数据库已经真正应用当前 scope 字段宽度。
+     *
+     * dbDelta 失败时不能提前写入 schema 版本，否则后续请求会永久跳过迁移。
+     */
+    private static function schemaIsCurrent(): bool
+    {
+        global $wpdb;
+
+        if (! isset($wpdb) || ! method_exists($wpdb, 'get_row') || ! method_exists($wpdb, 'get_results')) {
+            return false;
+        }
+
+        $column = $wpdb->get_row(
+            'SHOW COLUMNS FROM ' . self::tableName() . " WHERE Field = 'scope'",
+            ARRAY_A
+        );
+        $type = is_array($column) && isset($column['Type']) && is_scalar($column['Type'])
+            ? strtolower((string) $column['Type'])
+            : '';
+
+        if (
+            preg_match('/^varchar\(([0-9]+)\)/', $type, $matches) !== 1
+            || (int) $matches[1] < self::SCOPE_MAX_LENGTH
+        ) {
+            return false;
+        }
+
+        $indexes = $wpdb->get_results('SHOW INDEX FROM ' . self::tableName(), ARRAY_A);
+        $scopeIdentifierColumns = [];
+
+        if (! is_array($indexes)) {
+            return false;
+        }
+
+        foreach ($indexes as $index) {
+            if (
+                ! is_array($index)
+                || ($index['Key_name'] ?? '') !== 'scope_identifier'
+                || (int) ($index['Non_unique'] ?? 1) !== 0
+                || ! isset($index['Column_name'], $index['Seq_in_index'])
+            ) {
+                continue;
+            }
+
+            $scopeIdentifierColumns[(int) $index['Seq_in_index']] = (string) $index['Column_name'];
+        }
+
+        ksort($scopeIdentifierColumns);
+
+        return array_values($scopeIdentifierColumns) === ['scope', 'identifier_hash'];
     }
 }

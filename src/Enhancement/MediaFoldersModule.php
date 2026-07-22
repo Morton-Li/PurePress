@@ -26,6 +26,7 @@ final class MediaFoldersModule implements ModuleInterface
 
     private const string MODULE_ID = 'enhancement.media_folders';
     private const string NONCE_ACTION = 'purepress_media_folders';
+    private const int MAX_MOVE_ATTACHMENTS = 500;
 
     /**
      * 获取模块唯一 ID。
@@ -326,13 +327,29 @@ final class MediaFoldersModule implements ModuleInterface
             ]
         );
 
-        if (! is_wp_error($children) && is_array($children) && [] !== $children) {
+        if (is_wp_error($children)) {
+            wp_send_json_error(['message' => $children->get_error_message()], 400);
+        }
+
+        if (! is_array($children)) {
+            wp_send_json_error(['message' => '无法确认目录是否包含子目录。'], 500);
+        }
+
+        if ([] !== $children) {
             wp_send_json_error(['message' => '只能删除空目录。'], 400);
         }
 
         $objects = get_objects_in_term($folderId, self::TAXONOMY);
 
-        if (! is_wp_error($objects) && is_array($objects) && [] !== $objects) {
+        if (is_wp_error($objects)) {
+            wp_send_json_error(['message' => $objects->get_error_message()], 400);
+        }
+
+        if (! is_array($objects)) {
+            wp_send_json_error(['message' => '无法确认目录是否包含媒体文件。'], 500);
+        }
+
+        if ([] !== $objects) {
             wp_send_json_error(['message' => '只能删除没有媒体文件的目录。'], 400);
         }
 
@@ -364,28 +381,84 @@ final class MediaFoldersModule implements ModuleInterface
             wp_send_json_error(['message' => '请先选择媒体文件。'], 400);
         }
 
+        if (count($attachmentIds) > self::MAX_MOVE_ATTACHMENTS) {
+            wp_send_json_error(['message' => '单次最多移动 500 个媒体文件。'], 400);
+        }
+
+        $previousFolders = [];
+
+        // 在修改任何记录前完成整批对象和权限校验，避免前半批已移动、后半批才发现越权。
         foreach ($attachmentIds as $attachmentId) {
+            if (get_post_type($attachmentId) !== 'attachment') {
+                wp_send_json_error(['message' => '选中的对象不是有效媒体附件。'], 400);
+            }
+
             if (! current_user_can('edit_post', $attachmentId)) {
                 wp_send_json_error(['message' => '你没有权限移动选中的媒体文件。'], 403);
             }
 
-            $storageResult = apply_filters('purepress_move_attachment_to_media_folder', true, $attachmentId, $folderId);
+            $terms = wp_get_object_terms(
+                $attachmentId,
+                self::TAXONOMY,
+                [
+                    'fields' => 'ids',
+                ]
+            );
 
-            if (is_wp_error($storageResult)) {
-                wp_send_json_error(['message' => $storageResult->get_error_message()], 400);
+            if (is_wp_error($terms)) {
+                wp_send_json_error(['message' => $terms->get_error_message()], 400);
             }
 
-            if (false === $storageResult) {
-                wp_send_json_error(['message' => '媒体文件移动失败。'], 400);
-            }
+            $previousFolders[$attachmentId] = is_array($terms) ? array_map('intval', $terms) : [];
+        }
 
+        $movedCount = 0;
+
+        foreach ($attachmentIds as $attachmentId) {
+            // 先更新目录关系；失败时不触碰远端对象，避免文件路径和 taxonomy 分叉。
             $result = $folderId > 0
                 ? wp_set_object_terms($attachmentId, [$folderId], self::TAXONOMY, false)
                 : wp_set_object_terms($attachmentId, [], self::TAXONOMY, false);
 
             if (is_wp_error($result)) {
-                wp_send_json_error(['message' => $result->get_error_message()], 400);
+                wp_send_json_error(
+                    [
+                        'message' => $result->get_error_message(),
+                        'moved' => $movedCount,
+                        'folders' => $this->foldersForJs(),
+                    ],
+                    400
+                );
             }
+
+            $storageResult = apply_filters('purepress_move_attachment_to_media_folder', true, $attachmentId, $folderId);
+
+            if (is_wp_error($storageResult) || false === $storageResult) {
+                $rollback = wp_set_object_terms(
+                    $attachmentId,
+                    $previousFolders[$attachmentId],
+                    self::TAXONOMY,
+                    false
+                );
+                $message = is_wp_error($storageResult)
+                    ? $storageResult->get_error_message()
+                    : '媒体文件移动失败。';
+
+                if (is_wp_error($rollback)) {
+                    $message .= ' 原目录关系回滚失败，请立即检查该附件。';
+                }
+
+                wp_send_json_error(
+                    [
+                        'message' => $message,
+                        'moved' => $movedCount,
+                        'folders' => $this->foldersForJs(),
+                    ],
+                    400
+                );
+            }
+
+            ++$movedCount;
         }
 
         wp_send_json_success(['folders' => $this->foldersForJs()]);
@@ -503,7 +576,9 @@ final class MediaFoldersModule implements ModuleInterface
      */
     private function requestedFolderValue(): string
     {
-        $value = $_REQUEST[self::REQUEST_KEY] ?? 'all';
+        $value = array_key_exists(self::REQUEST_KEY, $_POST)
+            ? $_POST[self::REQUEST_KEY]
+            : ($_GET[self::REQUEST_KEY] ?? 'all');
 
         if (is_scalar($value)) {
             $value = (string) $value;
@@ -523,7 +598,7 @@ final class MediaFoldersModule implements ModuleInterface
      */
     private function submittedFolderId(): int
     {
-        $value = $_REQUEST[self::REQUEST_KEY] ?? 0;
+        $value = $_POST[self::REQUEST_KEY] ?? 0;
 
         if (is_scalar($value) && function_exists('wp_unslash')) {
             $value = wp_unslash((string) $value);

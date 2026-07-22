@@ -71,6 +71,18 @@
             .replace(/'/g, '&#039;');
     }
 
+    function failedRequestData(xhr) {
+        var response = xhr && xhr.responseJSON;
+
+        return response && response.data && typeof response.data === 'object' ? response.data : {};
+    }
+
+    function failedRequestMessage(xhr) {
+        var data = failedRequestData(xhr);
+
+        return data.message || settings.labels.requestFailed;
+    }
+
     function selectedFolderForUpload() {
         return /^\d+$/.test(String(state.currentFolder)) ? state.currentFolder : '';
     }
@@ -508,8 +520,8 @@
             }
 
             window.alert(response.data && response.data.message ? response.data.message : settings.labels.requestFailed);
-        }).fail(function () {
-            window.alert(settings.labels.requestFailed);
+        }).fail(function (xhr) {
+            window.alert(failedRequestMessage(xhr));
         });
     }
 
@@ -538,8 +550,8 @@
             }
 
             window.alert(response.data && response.data.message ? response.data.message : settings.labels.requestFailed);
-        }).fail(function () {
-            window.alert(settings.labels.requestFailed);
+        }).fail(function (xhr) {
+            window.alert(failedRequestMessage(xhr));
         });
     }
 
@@ -566,8 +578,8 @@
             }
 
             window.alert(response.data && response.data.message ? response.data.message : settings.labels.requestFailed);
-        }).fail(function () {
-            window.alert(settings.labels.requestFailed);
+        }).fail(function (xhr) {
+            window.alert(failedRequestMessage(xhr));
         });
     }
 
@@ -590,8 +602,22 @@
             }
 
             window.alert(response.data && response.data.message ? response.data.message : settings.labels.requestFailed);
-        }).fail(function () {
-            window.alert(settings.labels.requestFailed);
+
+            if (response.data && response.data.moved > 0) {
+                refreshCurrentView();
+            }
+        }).fail(function (xhr) {
+            var data = failedRequestData(xhr);
+
+            window.alert(failedRequestMessage(xhr));
+
+            if (Array.isArray(data.folders)) {
+                refreshFolders(data.folders);
+            }
+
+            if (parseInt(data.moved, 10) > 0) {
+                refreshCurrentView();
+            }
         });
     }
 

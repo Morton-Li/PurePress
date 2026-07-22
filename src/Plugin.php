@@ -19,6 +19,7 @@ use PurePress\Configuration\OptionRepository;
 use PurePress\Configuration\OptionSynchronizer;
 use PurePress\Contracts\ModuleInterface;
 use PurePress\Governance\RegistrationEmailVerificationStore;
+use PurePress\Integration\S3MediaModule;
 use PurePress\Lifecycle\UpgradeCleaner;
 use PurePress\Support\HookRegistry;
 use PurePress\Update\GitHubReleaseUpdater;
@@ -86,6 +87,10 @@ final class Plugin
 
         foreach ($this->modules() as $module) {
             if (! $options->isModuleEnabled($module->id())) {
+                if ($module instanceof S3MediaModule) {
+                    $module->registerManagedAttachmentHooks($hooks);
+                }
+
                 continue;
             }
 
