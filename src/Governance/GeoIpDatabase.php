@@ -19,13 +19,15 @@ use Throwable;
 
 final class GeoIpDatabase
 {
-    private const string DOWNLOAD_URL = 'https://git.io/GeoLite2-City.mmdb';
+    private const string RELEASE_API_URL = 'https://api.github.com/repos/P3TERX/GeoLite.mmdb/releases/latest';
+    private const string RELEASE_DOWNLOAD_PREFIX = 'https://github.com/P3TERX/GeoLite.mmdb/releases/download/';
     private const string DATABASE_FILE = 'GeoLite2-City.mmdb';
     private const string DATA_ROOT = 'purepress';
     private const string DATA_DIRECTORY = 'data';
     private const string GEOIP_DIRECTORY = 'geoip';
     private const int MINIMUM_DATABASE_SIZE = 1024;
-    private const int METADATA_SEARCH_BYTES = 131072;
+    private const int MAXIMUM_DATABASE_SIZE = 268435456;
+    private const int MAXIMUM_RELEASE_METADATA_SIZE = 1048576;
 
     /**
      * 获取 GeoIP 数据库状态。
@@ -35,7 +37,7 @@ final class GeoIpDatabase
     public function status(): array
     {
         $path = self::databasePath();
-        $exists = $path !== '' && is_readable($path);
+        $exists = $path !== '' && is_file($path) && ! is_link($path) && is_readable($path);
 
         return [
             'exists' => $exists,
@@ -69,6 +71,15 @@ final class GeoIpDatabase
             ];
         }
 
+        $releaseAsset = $this->releaseAsset();
+
+        if ($releaseAsset === []) {
+            return [
+                'success' => false,
+                'message' => '无法获取可信的 GeoIP 发布信息。',
+            ];
+        }
+
         $temporaryFile = $this->temporaryFile();
 
         if ($temporaryFile === '') {
@@ -78,7 +89,7 @@ final class GeoIpDatabase
             ];
         }
 
-        if (! function_exists('wp_remote_get')) {
+        if (! function_exists('wp_safe_remote_get')) {
             @unlink($temporaryFile);
 
             return [
@@ -87,13 +98,14 @@ final class GeoIpDatabase
             ];
         }
 
-        $response = wp_remote_get(
-            self::DOWNLOAD_URL,
+        $response = wp_safe_remote_get(
+            $releaseAsset['url'],
             [
                 'timeout' => 120,
                 'redirection' => 5,
                 'stream' => true,
                 'filename' => $temporaryFile,
+                'limit_response_size' => $releaseAsset['size'] + 1,
             ]
         );
 
@@ -110,7 +122,19 @@ final class GeoIpDatabase
             ? (int) wp_remote_retrieve_response_code($response)
             : 0;
 
-        if ($responseCode < 200 || $responseCode >= 300 || ! $this->isValidDatabaseFile($temporaryFile)) {
+        clearstatcache(true, $temporaryFile);
+        $downloadedSize = filesize($temporaryFile);
+        $downloadedDigest = hash_file('sha256', $temporaryFile);
+
+        if (
+            $responseCode < 200
+            || $responseCode >= 300
+            || ! is_int($downloadedSize)
+            || $downloadedSize !== $releaseAsset['size']
+            || ! is_string($downloadedDigest)
+            || ! hash_equals($releaseAsset['sha256'], strtolower($downloadedDigest))
+            || ! $this->isValidDatabaseFile($temporaryFile)
+        ) {
             @unlink($temporaryFile);
 
             return [
@@ -119,8 +143,16 @@ final class GeoIpDatabase
             ];
         }
 
-        $stagingFile = $databasePath . '.tmp';
-        @unlink($stagingFile);
+        try {
+            $stagingFile = $databasePath . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        } catch (Throwable) {
+            @unlink($temporaryFile);
+
+            return [
+                'success' => false,
+                'message' => '无法创建 GeoIP 数据库暂存文件。',
+            ];
+        }
 
         if (! @copy($temporaryFile, $stagingFile)) {
             @unlink($temporaryFile);
@@ -132,8 +164,13 @@ final class GeoIpDatabase
         }
 
         @unlink($temporaryFile);
+        $stagingDigest = hash_file('sha256', $stagingFile);
 
-        if (! $this->isValidDatabaseFile($stagingFile)) {
+        if (
+            ! is_string($stagingDigest)
+            || ! hash_equals($releaseAsset['sha256'], strtolower($stagingDigest))
+            || ! $this->isValidDatabaseFile($stagingFile)
+        ) {
             @unlink($stagingFile);
 
             return [
@@ -142,17 +179,36 @@ final class GeoIpDatabase
             ];
         }
 
-        if (is_file($databasePath) && strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
-            @unlink($databasePath);
+        $backupFile = '';
+
+        if ((is_file($databasePath) || is_link($databasePath)) && strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
+            $backupFile = $stagingFile . '.bak';
+
+            if (! @rename($databasePath, $backupFile)) {
+                @unlink($stagingFile);
+
+                return [
+                    'success' => false,
+                    'message' => '无法备份现有 GeoIP 数据库。',
+                ];
+            }
         }
 
         if (! @rename($stagingFile, $databasePath)) {
             @unlink($stagingFile);
 
+            if ($backupFile !== '') {
+                @rename($backupFile, $databasePath);
+            }
+
             return [
                 'success' => false,
                 'message' => '无法替换 GeoIP 数据库。',
             ];
+        }
+
+        if ($backupFile !== '') {
+            @unlink($backupFile);
         }
 
         @chmod($databasePath, 0644);
@@ -179,6 +235,8 @@ final class GeoIpDatabase
         if (
             ! class_exists(Reader::class)
             || self::databasePath() === ''
+            || ! is_file(self::databasePath())
+            || is_link(self::databasePath())
             || ! is_readable(self::databasePath())
             || false === filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)
         ) {
@@ -229,7 +287,7 @@ final class GeoIpDatabase
     {
         $path = self::dataRootPath();
 
-        if ($path === '' || ! is_dir($path)) {
+        if ($path === '' || (! is_dir($path) && ! is_link($path))) {
             return;
         }
 
@@ -265,6 +323,14 @@ final class GeoIpDatabase
      */
     private function ensureDatabaseDirectory(string $directory): bool
     {
+        $dataRoot = self::dataRootPath();
+
+        foreach ([$dataRoot, $dataRoot . '/' . self::DATA_DIRECTORY, $directory] as $candidate) {
+            if ($candidate !== '' && is_link($candidate)) {
+                return false;
+            }
+        }
+
         if (! is_dir($directory)) {
             $created = function_exists('wp_mkdir_p') ? wp_mkdir_p($directory) : mkdir($directory, 0755, true);
 
@@ -274,7 +340,9 @@ final class GeoIpDatabase
         }
 
         foreach ($this->protectableDirectories($directory) as $protectableDirectory) {
-            $this->ensureProtectionFiles($protectableDirectory);
+            if (! $this->ensureProtectionFiles($protectableDirectory)) {
+                return false;
+            }
         }
 
         return is_writable($directory);
@@ -312,18 +380,116 @@ final class GeoIpDatabase
      *
      * @param string $directory 目录路径。
      */
-    private function ensureProtectionFiles(string $directory): void
+    private function ensureProtectionFiles(string $directory): bool
     {
         $indexFile = $directory . '/index.php';
         $htaccessFile = $directory . '/.htaccess';
 
+        if (is_link($indexFile) || is_link($htaccessFile)) {
+            return false;
+        }
+
         if (! is_file($indexFile)) {
-            @file_put_contents($indexFile, "<?php\n// Silence is golden.\n");
+            $written = @file_put_contents($indexFile, "<?php\n// Silence is golden.\n", LOCK_EX);
+
+            if (false === $written) {
+                return false;
+            }
         }
 
         if (! is_file($htaccessFile)) {
-            @file_put_contents($htaccessFile, "Require all denied\nDeny from all\n");
+            $written = @file_put_contents($htaccessFile, "Require all denied\nDeny from all\n", LOCK_EX);
+
+            if (false === $written) {
+                return false;
+            }
         }
+
+        return true;
+    }
+
+    /**
+     * 从 GitHub Releases API 获取数据库资源及其发布摘要。
+     *
+     * 固定仓库、资源名称、下载路径和 SHA-256 格式，避免继续依赖不透明短链接，
+     * 并让实际下载文件可与发布元数据进行完整性核对。
+     *
+     * @return array{url: string, sha256: string, size: int}|array{}
+     */
+    private function releaseAsset(): array
+    {
+        if (! function_exists('wp_safe_remote_get')) {
+            return [];
+        }
+
+        $response = wp_safe_remote_get(
+            self::RELEASE_API_URL,
+            [
+                'timeout' => 20,
+                'redirection' => 0,
+                'limit_response_size' => self::MAXIMUM_RELEASE_METADATA_SIZE,
+                'headers' => [
+                    'Accept' => 'application/vnd.github+json',
+                    'X-GitHub-Api-Version' => '2022-11-28',
+                ],
+            ]
+        );
+
+        if (function_exists('is_wp_error') && is_wp_error($response)) {
+            return [];
+        }
+
+        $responseCode = function_exists('wp_remote_retrieve_response_code')
+            ? (int) wp_remote_retrieve_response_code($response)
+            : 0;
+        $body = function_exists('wp_remote_retrieve_body')
+            ? wp_remote_retrieve_body($response)
+            : '';
+
+        if ($responseCode !== 200 || ! is_string($body) || strlen($body) > self::MAXIMUM_RELEASE_METADATA_SIZE) {
+            return [];
+        }
+
+        $release = json_decode($body, true);
+
+        if (! is_array($release) || ! isset($release['assets']) || ! is_array($release['assets'])) {
+            return [];
+        }
+
+        foreach ($release['assets'] as $asset) {
+            if (! is_array($asset) || ($asset['name'] ?? '') !== self::DATABASE_FILE) {
+                continue;
+            }
+
+            $url = isset($asset['browser_download_url']) && is_string($asset['browser_download_url'])
+                ? $asset['browser_download_url']
+                : '';
+            $digest = isset($asset['digest']) && is_string($asset['digest']) ? strtolower($asset['digest']) : '';
+            $size = isset($asset['size']) && is_numeric($asset['size']) ? (int) $asset['size'] : 0;
+            $urlPath = parse_url($url, PHP_URL_PATH);
+            $expectedPathPrefix = '/P3TERX/GeoLite.mmdb/releases/download/';
+
+            if (
+                ($asset['state'] ?? '') !== 'uploaded'
+                || ! str_starts_with($url, self::RELEASE_DOWNLOAD_PREFIX)
+                || ! is_string($urlPath)
+                || ! str_starts_with($urlPath, $expectedPathPrefix)
+                || wp_basename($urlPath) !== self::DATABASE_FILE
+                || preg_match('/^sha256:([a-f0-9]{64})$/', $digest, $matches) !== 1
+                || $size < self::MINIMUM_DATABASE_SIZE
+                || $size > self::MAXIMUM_DATABASE_SIZE
+            ) {
+                return [];
+            }
+
+            return [
+                'url' => $url,
+                'sha256' => $matches[1],
+                'size' => $size,
+            ];
+        }
+
+        return [];
     }
 
     /**
@@ -349,28 +515,30 @@ final class GeoIpDatabase
      */
     private function isValidDatabaseFile(string $path): bool
     {
-        if (! is_readable($path)) {
+        if (! class_exists(Reader::class) || ! is_readable($path) || is_link($path)) {
             return false;
         }
 
         $size = filesize($path);
 
-        if (! is_int($size) || $size < self::MINIMUM_DATABASE_SIZE) {
+        if (! is_int($size) || $size < self::MINIMUM_DATABASE_SIZE || $size > self::MAXIMUM_DATABASE_SIZE) {
             return false;
         }
 
-        $handle = fopen($path, 'rb');
+        $reader = null;
 
-        if (! is_resource($handle)) {
+        try {
+            $reader = new Reader($path, ['zh-CN', 'zh-TW', 'en']);
+            $databaseType = $reader->metadata()->databaseType;
+
+            return is_string($databaseType) && str_contains($databaseType, 'City');
+        } catch (Throwable) {
             return false;
+        } finally {
+            if ($reader instanceof Reader) {
+                $reader->close();
+            }
         }
-
-        $offset = max(0, $size - self::METADATA_SEARCH_BYTES);
-        fseek($handle, $offset);
-        $tail = fread($handle, self::METADATA_SEARCH_BYTES);
-        fclose($handle);
-
-        return is_string($tail) && str_contains($tail, 'MaxMind.com');
     }
 
     /**
@@ -456,6 +624,11 @@ final class GeoIpDatabase
      */
     private static function deleteDirectory(string $path): void
     {
+        if (is_link($path)) {
+            @unlink($path);
+            return;
+        }
+
         $items = scandir($path);
 
         if (! is_array($items)) {
@@ -469,7 +642,7 @@ final class GeoIpDatabase
 
             $itemPath = $path . '/' . $item;
 
-            if (is_dir($itemPath)) {
+            if (is_dir($itemPath) && ! is_link($itemPath)) {
                 self::deleteDirectory($itemPath);
                 continue;
             }

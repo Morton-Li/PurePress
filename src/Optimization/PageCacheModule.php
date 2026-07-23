@@ -89,7 +89,7 @@ final class PageCacheModule implements ModuleInterface
 
         $cacheFile = $this->cacheFilePath();
 
-        if ($cacheFile === '' || ! is_readable($cacheFile) || $this->isExpired($cacheFile)) {
+        if ($cacheFile === '' || is_link($cacheFile) || ! is_readable($cacheFile) || $this->isExpired($cacheFile)) {
             return;
         }
 
@@ -182,7 +182,7 @@ final class PageCacheModule implements ModuleInterface
     {
         $path = self::cacheRootPath();
 
-        if ($path === '' || ! is_dir($path)) {
+        if ($path === '' || (! is_dir($path) && ! is_link($path))) {
             return;
         }
 
@@ -350,7 +350,12 @@ final class PageCacheModule implements ModuleInterface
             return false;
         }
 
-        if ($this->hasQueryString() || $this->hasBypassRequestHeader() || $this->hasKnownVisitorCookie()) {
+        if (
+            $this->hasQueryString()
+            || $this->hasBypassRequestHeader()
+            || $this->hasAuthorizationCredentials()
+            || $this->hasKnownVisitorCookie()
+        ) {
             return false;
         }
 
@@ -391,9 +396,19 @@ final class PageCacheModule implements ModuleInterface
                 str_starts_with($header, 'cache-control:')
                 && (
                     str_contains($header, 'no-store')
+                    || str_contains($header, 'no-cache')
                     || str_contains($header, 'private')
+                    || preg_match('/(?:s-maxage|max-age)\s*=\s*0(?:\D|$)/', $header) === 1
                 )
             ) {
+                return false;
+            }
+
+            if (str_starts_with($header, 'vary:') && ! $this->isSupportedVaryHeader($header)) {
+                return false;
+            }
+
+            if ($this->isSecuritySensitiveResponseHeader($header)) {
                 return false;
             }
         }
@@ -510,10 +525,10 @@ final class PageCacheModule implements ModuleInterface
 
         $script = "\n<script data-page-cache-hit=\"1\">console.info({$encodedMessage});</script>\n";
 
-        if (false !== stripos($html, '</body>')) {
-            $updated = preg_replace('/<\/body>/i', $script . '</body>', $html, 1);
+        $bodyEnd = strripos($html, '</body>');
 
-            return is_string($updated) ? $updated : $html;
+        if ($bodyEnd !== false) {
+            return substr($html, 0, $bodyEnd) . $script . substr($html, $bodyEnd);
         }
 
         return $html . $script;
@@ -561,7 +576,11 @@ final class PageCacheModule implements ModuleInterface
 
             $value = strtolower($value);
 
-            if (str_contains($value, 'no-cache') || str_contains($value, 'no-store')) {
+            if (
+                str_contains($value, 'no-cache')
+                || str_contains($value, 'no-store')
+                || preg_match('/max-age\s*=\s*0(?:\D|$)/', $value) === 1
+            ) {
                 return true;
             }
         }
@@ -570,36 +589,98 @@ final class PageCacheModule implements ModuleInterface
     }
 
     /**
-     * 判断当前访客是否携带会影响页面个性化的 Cookie。
+     * 判断请求是否携带 HTTP 认证凭据。
+     *
+     * WordPress 或其他插件可能在普通前台页面上使用 Basic/Bearer 认证。即使没有
+     * WordPress 登录 Cookie，也绝不能把此类响应写入匿名共享缓存。
      */
-    private function hasKnownVisitorCookie(): bool
+    private function hasAuthorizationCredentials(): bool
     {
-        $prefixes = [
-            'wordpress_logged_in_',
-            'wordpress_sec_',
-            'wp-postpass_',
-            'comment_author_',
-            'woocommerce_',
-            'wp_woocommerce_session_',
-        ];
-        $exactNames = [
-            'woocommerce_cart_hash',
-            'woocommerce_items_in_cart',
-        ];
+        foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'PHP_AUTH_USER', 'PHP_AUTH_PW'] as $serverKey) {
+            $value = $_SERVER[$serverKey] ?? '';
 
-        foreach (array_keys($_COOKIE) as $cookieName) {
-            if (in_array($cookieName, $exactNames, true)) {
+            if (is_scalar($value) && trim((string) $value) !== '') {
                 return true;
-            }
-
-            foreach ($prefixes as $prefix) {
-                if (str_starts_with((string) $cookieName, $prefix)) {
-                    return true;
-                }
             }
         }
 
         return false;
+    }
+
+    /**
+     * 判断响应的 Vary 维度是否可由当前缓存键安全表达。
+     *
+     * 压缩通常由 Web 服务器在读取缓存文件后处理，因此只允许
+     * `Vary: Accept-Encoding`；语言、Cookie、User-Agent 等差异均需要绕过缓存。
+     *
+     * @param string $header 小写后的完整 Vary 响应头。
+     */
+    private function isSupportedVaryHeader(string $header): bool
+    {
+        $value = trim(substr($header, strlen('vary:')));
+
+        if ($value === '') {
+            return true;
+        }
+
+        $tokens = array_values(
+            array_filter(
+                array_map('trim', explode(',', $value)),
+                static fn (string $token): bool => $token !== ''
+            )
+        );
+
+        return $tokens !== []
+            && count(array_diff($tokens, ['accept-encoding'])) === 0;
+    }
+
+    /**
+     * 判断响应头是否必须由动态响应原样保留。
+     *
+     * 当前缓存文件只保存 HTML；若缓存带有 CSP、反嵌入、跨域或搜索引擎策略的
+     * 响应，后续 PHP/Nginx 静态命中会丢失这些策略，因此此类响应直接绕过缓存。
+     *
+     * @param string $header 小写后的完整响应头。
+     */
+    private function isSecuritySensitiveResponseHeader(string $header): bool
+    {
+        foreach (
+            [
+                'access-control-',
+                'clear-site-data:',
+                'content-security-policy:',
+                'content-security-policy-report-only:',
+                'cross-origin-',
+                'nel:',
+                'permissions-policy:',
+                'referrer-policy:',
+                'report-to:',
+                'reporting-endpoints:',
+                'strict-transport-security:',
+                'x-content-type-options:',
+                'x-frame-options:',
+                'x-robots-tag:',
+            ] as $prefix
+        ) {
+            if (str_starts_with($header, $prefix)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * 判断当前访客是否携带 Cookie。
+     *
+     * 无法可靠判断第三方插件或主题是否会使用自定义 Cookie 个性化页面；对任何
+     * Cookie 请求都绕过匿名共享缓存，避免未知 Cookie 内容被缓存后提供给其他访客。
+     */
+    private function hasKnownVisitorCookie(): bool
+    {
+        $cookieHeader = $_SERVER['HTTP_COOKIE'] ?? '';
+
+        return is_scalar($cookieHeader) && trim((string) $cookieHeader) !== '';
     }
 
     /**
@@ -706,20 +787,29 @@ final class PageCacheModule implements ModuleInterface
      */
     private function requestHost(): string
     {
-        $host = $_SERVER['HTTP_HOST'] ?? '';
+        $homeUrl = function_exists('home_url') ? home_url('/') : '';
+        $expectedHost = is_string($homeUrl) ? parse_url($homeUrl, PHP_URL_HOST) : '';
+        $expectedHost = is_string($expectedHost) ? strtolower(rtrim(trim($expectedHost), '.')) : '';
+        $hostHeader = $_SERVER['HTTP_HOST'] ?? '';
 
-        if (! is_string($host) || trim($host) === '') {
-            $host = function_exists('home_url') ? (string) parse_url(home_url('/'), PHP_URL_HOST) : '';
+        if (! is_string($hostHeader) || trim($hostHeader) === '') {
+            return $expectedHost;
         }
 
-        $host = strtolower(trim($host));
+        $hostHeader = trim($hostHeader);
 
-        if (str_contains($host, ':')) {
-            $parsedHost = parse_url('http://' . $host, PHP_URL_HOST);
-            $host = is_string($parsedHost) && $parsedHost !== '' ? $parsedHost : $host;
+        if (preg_match('/[\\s\\\\\/?#@]/', $hostHeader) === 1) {
+            return '';
         }
 
-        return $host;
+        $parsedHost = parse_url('http://' . $hostHeader, PHP_URL_HOST);
+        $host = is_string($parsedHost) ? strtolower(rtrim(trim($parsedHost), '.')) : '';
+
+        if ($host === '' || ($expectedHost !== '' && ! hash_equals($expectedHost, $host))) {
+            return '';
+        }
+
+        return $expectedHost !== '' ? $expectedHost : $host;
     }
 
     /**
@@ -820,8 +910,29 @@ final class PageCacheModule implements ModuleInterface
      */
     private static function ensureDirectory(string $directory): bool
     {
-        if ($directory === '') {
+        if ($directory === '' || is_link($directory)) {
             return false;
+        }
+
+        $contentDirectory = defined('WP_CONTENT_DIR') ? rtrim((string) WP_CONTENT_DIR, '/\\') : '';
+
+        if ($contentDirectory === '' || ! str_starts_with($directory, $contentDirectory . '/')) {
+            return false;
+        }
+
+        $relativeDirectory = substr($directory, strlen($contentDirectory) + 1);
+        $currentDirectory = $contentDirectory;
+
+        foreach (explode('/', str_replace('\\', '/', $relativeDirectory)) as $segment) {
+            if ($segment === '' || $segment === '.' || $segment === '..') {
+                return false;
+            }
+
+            $currentDirectory .= '/' . $segment;
+
+            if (is_link($currentDirectory)) {
+                return false;
+            }
         }
 
         if (is_dir($directory)) {
@@ -842,6 +953,11 @@ final class PageCacheModule implements ModuleInterface
      */
     private static function deleteDirectory(string $path): void
     {
+        if (is_link($path)) {
+            @unlink($path);
+            return;
+        }
+
         $items = scandir($path);
 
         if (! is_array($items)) {
@@ -874,6 +990,10 @@ final class PageCacheModule implements ModuleInterface
      */
     private static function deleteExpiredFiles(string $path, int $ttlSeconds): void
     {
+        if (is_link($path)) {
+            return;
+        }
+
         $items = scandir($path);
 
         if (! is_array($items)) {
@@ -921,7 +1041,7 @@ final class PageCacheModule implements ModuleInterface
      */
     private static function removeDirectoryIfEmpty(string $path): void
     {
-        if (! is_dir($path)) {
+        if (! is_dir($path) || is_link($path)) {
             return;
         }
 
@@ -971,6 +1091,14 @@ final class PageCacheModule implements ModuleInterface
     {
         $files = 0;
         $size = 0;
+
+        if (is_link($path)) {
+            return [
+                'files' => 0,
+                'size' => 0,
+            ];
+        }
+
         $items = scandir($path);
 
         if (! is_array($items)) {

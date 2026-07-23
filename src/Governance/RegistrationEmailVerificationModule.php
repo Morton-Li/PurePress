@@ -25,6 +25,8 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
     private const string ERROR_PENDING = 'purepress_registration_pending';
     private const string QUERY_STATUS = 'purepress_registration';
     private const string QUERY_VERIFY = 'purepress_verify_registration';
+    private const string VERIFICATION_COOKIE = 'purepress_pending_registration';
+    private const int VERIFICATION_COOKIE_TTL = 1800;
 
     /**
      * 模块配置。
@@ -172,6 +174,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
 
         if ($credentials['login'] === '' || $credentials['key'] === '') {
             if ($strict) {
+                $this->clearVerificationCookie();
                 $this->renderStatusPage('invalid');
             }
 
@@ -182,7 +185,10 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
 
         if ([] === $pending) {
             if ($strict) {
+                $this->clearVerificationCookie();
                 $this->renderStatusPage('invalid');
+            } elseif ($this->isVerificationCookieRequest()) {
+                $this->clearVerificationCookie();
             }
 
             return;
@@ -190,8 +196,16 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
 
         if ($this->store->isExpired($pending)) {
             $this->store->deleteById((int) ($pending['id'] ?? 0));
+            $this->clearVerificationCookie();
             wp_safe_redirect($this->statusUrl('expired'));
             exit;
+        }
+
+        if (! $this->isPasswordSetupSubmission() && $this->shouldExchangeUrlCredentials()) {
+            if ($this->storeVerificationCookie($credentials['login'], $credentials['key'], $pending)) {
+                wp_safe_redirect($this->cleanVerificationUrl($frontendRequest));
+                exit;
+            }
         }
 
         if ($this->isPasswordSetupSubmission()) {
@@ -230,6 +244,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
         }
 
         $this->store->deleteById((int) ($pending['id'] ?? 0));
+        $this->clearVerificationCookie();
 
         wp_safe_redirect($this->statusUrl('verified'));
         exit;
@@ -251,12 +266,13 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
         add_filter('purepress_skip_registration_rate_limit', '__return_true', 1000);
         add_filter('wp_send_new_user_notification_to_user', '__return_false', 1000);
 
-        $userId = register_new_user($userLogin, $userEmail);
-
-        remove_filter('wp_send_new_user_notification_to_user', '__return_false', 1000);
-        remove_filter('purepress_skip_registration_rate_limit', '__return_true', 1000);
-
-        $this->creatingVerifiedUser = false;
+        try {
+            $userId = register_new_user($userLogin, $userEmail);
+        } finally {
+            remove_filter('wp_send_new_user_notification_to_user', '__return_false', 1000);
+            remove_filter('purepress_skip_registration_rate_limit', '__return_true', 1000);
+            $this->creatingVerifiedUser = false;
+        }
 
         if ($userId instanceof WP_Error) {
             return $userId;
@@ -308,6 +324,14 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function renderPasswordSetupPage(array $pending, string $token, WP_Error $errors, bool $frontendRequest): never
     {
+        if (! headers_sent()) {
+            header('Referrer-Policy: no-referrer');
+
+            if (function_exists('nocache_headers')) {
+                nocache_headers();
+            }
+        }
+
         $userLogin = isset($pending['user_login']) && is_scalar($pending['user_login']) ? (string) $pending['user_login'] : '';
         $userEmail = isset($pending['user_email']) && is_scalar($pending['user_email']) ? (string) $pending['user_email'] : '';
         $actionUrl = $frontendRequest
@@ -608,10 +632,196 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function submittedVerificationCredentials(): array
     {
-        return [
-            'login' => $this->requestString('login'),
-            'key' => $this->requestString('key'),
+        $source = $this->isPasswordSetupSubmission() ? $_POST : $_GET;
+        $credentials = [
+            'login' => $this->requestString($source, 'login'),
+            'key' => $this->requestString($source, 'key'),
         ];
+
+        if ($credentials['login'] !== '' || $credentials['key'] !== '') {
+            return $credentials;
+        }
+
+        return $this->isVerificationCookieRequest() ? $this->verificationCookieCredentials() : $credentials;
+    }
+
+    /**
+     * 判断是否应把邮件 URL 中的凭据换成短期 HttpOnly Cookie。
+     */
+    private function shouldExchangeUrlCredentials(): bool
+    {
+        return ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET'
+            && $this->queryString('login') !== ''
+            && $this->queryString('key') !== ''
+            && ! headers_sent();
+    }
+
+    /**
+     * 保存短期验证 Cookie，避免 token 留在密码表单页面 URL 和 Referer 中。
+     *
+     * @param string              $userLogin 用户名。
+     * @param string              $token     明文 token。
+     * @param array<string,mixed> $pending   待验证记录。
+     */
+    private function storeVerificationCookie(string $userLogin, string $token, array $pending): bool
+    {
+        $json = function_exists('wp_json_encode')
+            ? wp_json_encode(['login' => $userLogin, 'key' => $token])
+            : json_encode(['login' => $userLogin, 'key' => $token]);
+
+        if (! is_string($json)) {
+            return false;
+        }
+
+        $payload = rtrim(strtr(base64_encode($json), '+/', '-_'), '=');
+        $signature = hash_hmac('sha256', $payload, $this->verificationCookieSecret());
+        $pendingExpiresAt = isset($pending['expires_at']) && is_scalar($pending['expires_at'])
+            ? strtotime((string) $pending['expires_at'] . ' UTC')
+            : false;
+        $expiresAt = time() + self::VERIFICATION_COOKIE_TTL;
+
+        if (is_int($pendingExpiresAt) && $pendingExpiresAt > 0) {
+            $expiresAt = min($expiresAt, $pendingExpiresAt);
+        }
+
+        if ($expiresAt <= time()) {
+            return false;
+        }
+
+        $value = $payload . '.' . $signature;
+        $stored = setcookie(
+            $this->verificationCookieName(),
+            $value,
+            [
+                'expires' => $expiresAt,
+                'path' => '/',
+                'domain' => defined('COOKIE_DOMAIN') ? (string) COOKIE_DOMAIN : '',
+                'secure' => function_exists('is_ssl') && is_ssl(),
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]
+        );
+
+        if ($stored) {
+            $_COOKIE[$this->verificationCookieName()] = $value;
+        }
+
+        return $stored;
+    }
+
+    /**
+     * 判断当前请求是否允许使用短期验证 Cookie。
+     */
+    private function isVerificationCookieRequest(): bool
+    {
+        return $this->queryString(self::QUERY_VERIFY) === '1'
+            || $this->postString('purepress_pending_registration') === '1';
+    }
+
+    /**
+     * 读取并验证短期验证 Cookie。
+     *
+     * @return array{login: string, key: string}
+     */
+    private function verificationCookieCredentials(): array
+    {
+        $value = $_COOKIE[$this->verificationCookieName()] ?? '';
+
+        if (! is_string($value) || strlen($value) > 2048 || ! str_contains($value, '.')) {
+            return ['login' => '', 'key' => ''];
+        }
+
+        [$payload, $signature] = explode('.', $value, 2);
+        $expectedSignature = hash_hmac('sha256', $payload, $this->verificationCookieSecret());
+
+        if (
+            preg_match('/^[A-Za-z0-9_-]+$/D', $payload) !== 1
+            || preg_match('/^[a-f0-9]{64}$/D', $signature) !== 1
+            || ! hash_equals($expectedSignature, $signature)
+        ) {
+            return ['login' => '', 'key' => ''];
+        }
+
+        $padding = (4 - strlen($payload) % 4) % 4;
+        $json = base64_decode(strtr($payload, '-_', '+/') . str_repeat('=', $padding), true);
+        $credentials = is_string($json) ? json_decode($json, true, 4) : null;
+
+        if (! is_array($credentials)) {
+            return ['login' => '', 'key' => ''];
+        }
+
+        return [
+            'login' => isset($credentials['login']) && is_string($credentials['login'])
+                ? trim($credentials['login'])
+                : '',
+            'key' => isset($credentials['key']) && is_string($credentials['key'])
+                ? trim($credentials['key'])
+                : '',
+        ];
+    }
+
+    /**
+     * 生成不再包含用户名和 token 的验证页面 URL。
+     *
+     * @param bool $frontendRequest 是否为前台入口。
+     */
+    private function cleanVerificationUrl(bool $frontendRequest): string
+    {
+        if ($frontendRequest) {
+            return add_query_arg(self::QUERY_VERIFY, '1', home_url('/'));
+        }
+
+        return add_query_arg(
+            [
+                'action' => 'rp',
+                self::QUERY_VERIFY => '1',
+            ],
+            network_site_url('wp-login.php', 'login')
+        );
+    }
+
+    /**
+     * 清除短期验证 Cookie。
+     */
+    private function clearVerificationCookie(): void
+    {
+        $cookieName = $this->verificationCookieName();
+        unset($_COOKIE[$cookieName]);
+
+        if (headers_sent()) {
+            return;
+        }
+
+        setcookie(
+            $cookieName,
+            '',
+            [
+                'expires' => time() - HOUR_IN_SECONDS,
+                'path' => '/',
+                'domain' => defined('COOKIE_DOMAIN') ? (string) COOKIE_DOMAIN : '',
+                'secure' => function_exists('is_ssl') && is_ssl(),
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]
+        );
+    }
+
+    /**
+     * 获取站点隔离后的验证 Cookie 名称。
+     */
+    private function verificationCookieName(): string
+    {
+        $cookieHash = defined('COOKIEHASH') && is_scalar(COOKIEHASH) ? (string) COOKIEHASH : 'default';
+
+        return self::VERIFICATION_COOKIE . '_' . (string) preg_replace('/[^a-zA-Z0-9_-]/', '', $cookieHash);
+    }
+
+    /**
+     * 获取验证 Cookie 签名密钥。
+     */
+    private function verificationCookieSecret(): string
+    {
+        return function_exists('wp_salt') ? wp_salt('auth') : 'purepress-registration-verification';
     }
 
     /**
@@ -620,15 +830,15 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
     private function passwordSubmissionErrors(): WP_Error
     {
         $errors = new WP_Error();
-        $nonce = $this->requestString('_wpnonce');
+        $nonce = $this->postString('_wpnonce');
 
         if (! function_exists('wp_verify_nonce') || ! wp_verify_nonce($nonce, 'purepress_complete_registration')) {
             $errors->add('purepress_invalid_nonce', '请求已失效，请重新打开邮件链接。');
             return $errors;
         }
 
-        $pass1 = $this->requestString('pass1');
-        $pass2 = $this->requestString('pass2');
+        $pass1 = $this->postString('pass1');
+        $pass2 = $this->postString('pass2');
 
         if ($pass1 === '') {
             $errors->add('password_reset_empty', '请输入新密码。');
@@ -644,7 +854,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function submittedPassword(): string
     {
-        return $this->requestString('pass1');
+        return $this->postString('pass1');
     }
 
     /**
@@ -652,7 +862,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function isPasswordSetupSubmission(): bool
     {
-        return $this->requestString('purepress_pending_registration') === '1'
+        return $this->postString('purepress_pending_registration') === '1'
             && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST';
     }
 
@@ -661,8 +871,8 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function isFrontendVerificationRequest(): bool
     {
-        return $this->requestString(self::QUERY_VERIFY) === '1'
-            || $this->requestString('purepress_pending_registration') === '1';
+        return $this->queryString(self::QUERY_VERIFY) === '1'
+            || $this->postString('purepress_pending_registration') === '1';
     }
 
     /**
@@ -670,7 +880,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      */
     private function requestedStatus(): string
     {
-        $status = $this->requestString(self::QUERY_STATUS);
+        $status = $this->queryString(self::QUERY_STATUS);
 
         return in_array($status, ['pending', 'verified', 'expired', 'invalid'], true) ? $status : '';
     }
@@ -851,7 +1061,7 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
     {
         return [
             'request_uri' => isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '',
-            'redirect_to' => $this->requestString('redirect_to'),
+            'redirect_to' => $this->postString('redirect_to') ?: $this->queryString('redirect_to'),
         ];
     }
 
@@ -905,9 +1115,32 @@ final class RegistrationEmailVerificationModule implements ModuleInterface
      *
      * @param string $key 请求字段名。
      */
-    private function requestString(string $key): string
+    private function queryString(string $key): string
     {
-        $value = $_REQUEST[$key] ?? '';
+        return $this->requestString($_GET, $key);
+    }
+
+    /**
+     * 读取 POST 表单字符串值。
+     *
+     * @param string $key 表单字段名。
+     */
+    private function postString(string $key): string
+    {
+        return $this->requestString($_POST, $key);
+    }
+
+    /**
+     * 从指定请求来源读取字符串值。
+     *
+     * 不读取 `$_REQUEST`，避免同名 Cookie 覆盖验证凭据、nonce 或状态参数。
+     *
+     * @param array<string,mixed> $source 请求来源。
+     * @param string              $key    请求字段名。
+     */
+    private function requestString(array $source, string $key): string
+    {
+        $value = $source[$key] ?? '';
 
         if (! is_scalar($value)) {
             return '';

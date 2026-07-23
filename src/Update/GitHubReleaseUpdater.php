@@ -98,6 +98,14 @@ final class GitHubReleaseUpdater
             return false;
         }
 
+        $installedVersion = isset($pluginData['Version']) && is_scalar($pluginData['Version'])
+            ? (string) $pluginData['Version']
+            : PUREPRESS_VERSION;
+
+        if (! version_compare($manifest->version(), $installedVersion, '>')) {
+            return false;
+        }
+
         return [
             'slug' => 'purepress',
             'version' => $manifest->version(),
@@ -114,20 +122,24 @@ final class GitHubReleaseUpdater
     /**
      * 下载并校验 PurePress 更新包。
      *
-     * @param false|string|WP_Error $reply      已有下载结果。
+     * @param mixed                 $reply      已有下载结果。
      * @param string                $package    安装包地址。
      * @param WP_Upgrader           $upgrader   WordPress 更新器。
      * @param array<string,mixed>   $hookExtra  更新上下文。
      *
-     * @return false|string|WP_Error 临时文件路径、错误或原始值。
+     * @return mixed 临时文件路径、错误或原始值。
      */
     public function verifyPackageDownload(
-        false|string|WP_Error $reply,
+        mixed $reply,
         string $package,
         WP_Upgrader $upgrader,
         array $hookExtra
-    ): false|string|WP_Error {
-        if ($reply !== false || ! $this->isPurePressUpdate($hookExtra)) {
+    ): mixed {
+        if (! $this->isPurePressUpdate($hookExtra) || $reply instanceof WP_Error) {
+            return $reply;
+        }
+
+        if ($reply !== false && ! is_string($reply)) {
             return $reply;
         }
 
@@ -135,6 +147,14 @@ final class GitHubReleaseUpdater
 
         if ($expectedDigest === null) {
             return new WP_Error('purepress_update_unverified', 'PurePress 无法验证更新包来源。');
+        }
+
+        if (is_string($reply)) {
+            $actualDigest = is_readable($reply) ? hash_file('sha256', $reply) : false;
+
+            return is_string($actualDigest) && hash_equals($expectedDigest, strtolower($actualDigest))
+                ? $reply
+                : new WP_Error('purepress_update_digest_mismatch', 'PurePress 更新包完整性校验失败。');
         }
 
         if (! function_exists('download_url')) {
@@ -195,6 +215,11 @@ final class GitHubReleaseUpdater
                 return null;
             }
 
+            if (strlen($body) > self::MANIFEST_MAX_BYTES) {
+                self::clearCache();
+                return null;
+            }
+
             $this->manifest = ReleaseManifest::fromJson($body);
 
             if ($this->manifest instanceof ReleaseManifest) {
@@ -227,7 +252,13 @@ final class GitHubReleaseUpdater
         }
 
         $body = wp_remote_retrieve_body($response);
-        $this->manifest = is_string($body) ? ReleaseManifest::fromJson($body) : null;
+
+        if (! is_string($body) || strlen($body) > self::MANIFEST_MAX_BYTES) {
+            $this->cacheManifestBody('', self::FAILURE_CACHE_TTL);
+            return null;
+        }
+
+        $this->manifest = ReleaseManifest::fromJson($body);
 
         if (! $this->manifest instanceof ReleaseManifest) {
             $this->cacheManifestBody('', self::FAILURE_CACHE_TTL);
@@ -275,28 +306,6 @@ final class GitHubReleaseUpdater
      */
     private function digestForPackage(string $package): ?string
     {
-        $updates = function_exists('get_site_transient') ? get_site_transient('update_plugins') : false;
-        $pluginFile = $this->pluginFile();
-        $responses = is_object($updates) && isset($updates->response) && is_array($updates->response)
-            ? $updates->response
-            : [];
-        $update = $responses[$pluginFile] ?? null;
-
-        if (is_array($update)) {
-            $update = (object) $update;
-        }
-
-        if (
-            is_object($update)
-            && isset($update->package, $update->sha256)
-            && is_string($update->package)
-            && is_string($update->sha256)
-            && $update->package === $package
-            && preg_match('/^[a-f0-9]{64}$/D', $update->sha256) === 1
-        ) {
-            return $update->sha256;
-        }
-
         $manifest = $this->manifest();
 
         if (! $manifest instanceof ReleaseManifest || $manifest->packageUrl() !== $package) {
