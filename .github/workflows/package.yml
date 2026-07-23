@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          plugin_version="$(php -r '
+          source_version="$(php -r '
           $plugin = file_get_contents("purepress.php");
           if (! preg_match("/^\\s*\\*\\s*Version:\\s*([^\\s]+)/m", $plugin, $matches)) {
               fwrite(STDERR, "Unable to read plugin version from purepress.php\n");
@@ -68,15 +68,15 @@ jobs:
               exit 1
             fi
 
-            if [[ "${plugin_version}" != "${version}" ]]; then
-              echo "Tag version ${version} does not match purepress.php version ${plugin_version}." >&2
+            package_version="${GITHUB_REF_NAME}"
+          else
+            if [[ ! "${source_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Source version ${source_version} does not match the required X.Y.Z pattern." >&2
               exit 1
             fi
 
-            package_version="${GITHUB_REF_NAME}"
-          else
-            version="${plugin_version}"
-            package_version="manual-${version}-${GITHUB_RUN_NUMBER}"
+            version="${source_version}-dev.${GITHUB_RUN_NUMBER}"
+            package_version="${version}"
           fi
 
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
@@ -99,8 +99,84 @@ jobs:
             --exclude 'AGENT.md' \
             --exclude '*.log'
 
+          php -r '
+          [$pluginFile, $version] = array_slice($argv, 1);
+          $plugin = file_get_contents($pluginFile);
+
+          if ($plugin === false) {
+              fwrite(STDERR, "Unable to read {$pluginFile}.\n");
+              exit(1);
+          }
+
+          $headerReplacements = 0;
+          $plugin = preg_replace_callback(
+              "/^(\\s*\\*\\s*Version:\\s*)\\S+\\s*$/m",
+              static function (array $matches) use ($version): string {
+                  return $matches[1] . $version;
+              },
+              $plugin,
+              1,
+              $headerReplacements
+          );
+          $constantReplacements = 0;
+          $plugin = is_string($plugin) ? preg_replace_callback(
+              "/(define\\(\\s*\\x27PUREPRESS_VERSION\\x27\\s*,\\s*\\x27)[^\\x27]+(\\x27\\s*\\);)/",
+              static function (array $matches) use ($version): string {
+                  return $matches[1] . $version . $matches[2];
+              },
+              $plugin,
+              1,
+              $constantReplacements
+          ) : null;
+
+          if (! is_string($plugin) || $headerReplacements !== 1 || $constantReplacements !== 1) {
+              fwrite(STDERR, "Unable to replace the packaged plugin version.\n");
+              exit(1);
+          }
+
+          if (file_put_contents($pluginFile, $plugin) === false) {
+              fwrite(STDERR, "Unable to write {$pluginFile}.\n");
+              exit(1);
+          }
+          ' build/purepress/purepress.php "${{ steps.version.outputs.version }}"
+
           cd build
           zip -qr "../dist/${{ steps.version.outputs.zip_name }}" purepress
+
+      - name: Validate plugin package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          package_path="dist/${{ steps.version.outputs.zip_name }}"
+          plugin_file="$(mktemp)"
+          trap 'rm -f "${plugin_file}"' EXIT
+
+          test "$(unzip -Z1 "${package_path}" | sed -n '1p')" = "purepress/"
+          unzip -Z1 "${package_path}" | grep -Fx "purepress/purepress.php" >/dev/null
+          unzip -Z1 "${package_path}" | grep -Fx "purepress/vendor/autoload.php" >/dev/null
+          unzip -tq "${package_path}"
+          unzip -p "${package_path}" purepress/purepress.php > "${plugin_file}"
+
+          php -r '
+          [$pluginFile, $version] = array_slice($argv, 1);
+          $plugin = file_get_contents($pluginFile);
+
+          if ($plugin === false) {
+              fwrite(STDERR, "Unable to read packaged plugin file.\n");
+              exit(1);
+          }
+
+          if (! preg_match("/^\\s*\\*\\s*Version:\\s*([^\\s]+)/m", $plugin, $matches) || $matches[1] !== $version) {
+              fwrite(STDERR, "Packaged plugin header version does not match the package version.\n");
+              exit(1);
+          }
+
+          if (! preg_match("/define\\(\\s*\\x27PUREPRESS_VERSION\\x27\\s*,\\s*\\x27([^\\x27]+)\\x27\\s*\\);/", $plugin, $matches) || $matches[1] !== $version) {
+              fwrite(STDERR, "Packaged PUREPRESS_VERSION does not match the package version.\n");
+              exit(1);
+          }
+          ' "${plugin_file}" "${{ steps.version.outputs.version }}"
 
       - name: Build release update manifest
         if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -145,20 +221,15 @@ jobs:
               $manifestFile,
               json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n"
           );
-          ' purepress.php dist/purepress-update.json "${{ steps.version.outputs.version }}" "${package_url}" "${package_sha256}" "${details_url}"
+          ' build/purepress/purepress.php dist/purepress-update.json "${{ steps.version.outputs.version }}" "${package_url}" "${package_sha256}" "${details_url}"
 
-      - name: Validate release package and update manifest
+      - name: Validate release update manifest
         if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
 
           package_path="dist/${{ steps.version.outputs.zip_name }}"
-          test "$(unzip -Z1 "${package_path}" | sed -n '1p')" = "purepress/"
-          unzip -Z1 "${package_path}" | grep -Fx "purepress/purepress.php" >/dev/null
-          unzip -Z1 "${package_path}" | grep -Fx "purepress/vendor/autoload.php" >/dev/null
-          unzip -tq "${package_path}"
-
           php -r '
           [$manifestFile, $packageFile, $version] = array_slice($argv, 1);
           $manifest = json_decode(file_get_contents($manifestFile), true, 16, JSON_THROW_ON_ERROR);
